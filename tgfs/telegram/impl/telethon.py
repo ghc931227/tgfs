@@ -13,6 +13,41 @@ from telethon.tl.types import InputDocumentFileLocation, PeerChannel
 
 from tgfs.config import Config
 from tgfs.errors import TechnicalError, UnDownloadableMessage
+
+logger = logging.getLogger(__name__)
+
+
+def _proxy_from_env() -> Optional[tuple]:
+    """Build a Telethon proxy tuple from the TGFS_PROXY env var.
+
+    Supported formats: socks5://[user:pass@]host:port, http://[user:pass@]host:port.
+    Returns None when TGFS_PROXY is unset (direct connection).
+    """
+    url = os.environ.get("TGFS_PROXY", "").strip()
+    if not url:
+        return None
+
+    from urllib.parse import urlparse
+
+    parsed = urlparse(url)
+    scheme = parsed.scheme.lower() or "socks5"
+    if scheme not in ("socks5", "socks4", "http"):
+        raise ValueError(f"Unsupported proxy scheme: {scheme}")
+    if not parsed.hostname or not parsed.port:
+        raise ValueError(f"Invalid proxy URL: {url}")
+    proxy = (
+        scheme,
+        parsed.hostname,
+        parsed.port,
+        True,
+        parsed.username,
+        parsed.password,
+    )
+    logger.info(f"Using proxy {scheme}://{parsed.hostname}:{parsed.port}")
+    return proxy
+
+
+PROXY = _proxy_from_env()
 from tgfs.reqres import (
     Document,
     DownloadFileReq,
@@ -39,8 +74,6 @@ from tgfs.reqres import (
 from tgfs.telegram.interface import ITDLibClient
 from tgfs.utils.message_cache import channel_cache
 from tgfs.utils.others import exclude_none
-
-logger = logging.getLogger(__name__)
 
 
 def _document_filename(doc: tlt.Document) -> Optional[str]:
@@ -340,10 +373,10 @@ async def login_as_account(config: Config) -> TelegramClient:
 
     session = Session(config.telegram.account.session_file)
     if sess := session.get():
-        client = TelegramClient(sess, api_id, api_hash)
+        client = TelegramClient(sess, api_id, api_hash, proxy=PROXY)
         await client.connect()
     else:
-        client = TelegramClient(StringSession(), api_id, api_hash)
+        client = TelegramClient(StringSession(), api_id, api_hash, proxy=PROXY)
         await client.connect()
 
         phone_number = input("Phone number (with country code): ")
@@ -384,10 +417,10 @@ async def login_as_bots(config: Config) -> List[TelegramClient]:
         )
 
         if sess := session.get():
-            client = TelegramClient(sess, api_id, api_hash)
+            client = TelegramClient(sess, api_id, api_hash, proxy=PROXY)
             await client.connect()
         else:
-            client = TelegramClient(StringSession(), api_id, api_hash)
+            client = TelegramClient(StringSession(), api_id, api_hash, proxy=PROXY)
             await client.connect()
             await client.start(bot_token=token)  # type: ignore
             session.save_multibot(client.session.save())  # type: ignore
