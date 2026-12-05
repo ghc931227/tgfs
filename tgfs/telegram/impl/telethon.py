@@ -1,4 +1,5 @@
 import asyncio
+import collections
 import logging
 import math
 import os
@@ -338,8 +339,14 @@ class TelethonAPI(ITDLibClient):
 
             async def producer():
                 try:
+                    # 保持至多 parallel 个分段同时在下载, 但按序投递结果
+                    inflight = collections.deque()
                     for i in range(total_pieces):
-                        await queue.put(await download_piece(i))
+                        inflight.append(asyncio.ensure_future(download_piece(i)))
+                        while len(inflight) >= parallel:
+                            await queue.put(await inflight.popleft())
+                    while inflight:
+                        await queue.put(await inflight.popleft())
                     await queue.put(None)
                 except Exception as e:
                     await queue.put(e)
