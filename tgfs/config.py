@@ -187,7 +187,6 @@ class TGFSConfig:
     jwt: JWTConfig
     metadata: Dict[str, MetadataConfig]
     server: ServerConfig
-    botchat: List[BotChatItemConfig] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data: Dict) -> Self:
@@ -209,10 +208,6 @@ class TGFSConfig:
                 k: MetadataConfig.from_dict(v) for k, v in metadata_config.items()
             },
             server=ServerConfig.from_dict(data["server"]),
-            botchat=[
-                BotChatItemConfig.from_dict(item)
-                for item in data.get("botchat", [])
-            ],
         )
 
 
@@ -258,6 +253,7 @@ class TelegramConfig:
     bot: BotConfig
     private_file_channel: List[str]
     lib: Literal["pyrogram", "telethon"]
+    botchat: List[BotChatItemConfig] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data: dict) -> "TelegramConfig":
@@ -270,6 +266,11 @@ class TelegramConfig:
             bot=BotConfig.from_dict(data["bot"]),
             private_file_channel=data["private_file_channel"],
             lib=data.get("lib") or "telethon",
+            # 虚拟对话目录 (与 private_file_channel 同级: 都是"要访问哪些对话")
+            botchat=[
+                BotChatItemConfig.from_dict(item)
+                for item in data.get("botchat", [])
+            ],
         )
 
 

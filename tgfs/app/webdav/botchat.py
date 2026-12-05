@@ -7,7 +7,7 @@ WebDAV 只读目录:
   - 下载 = 用用户账号登录态按需流式拉取, 不落盘、不转存、不占双份流量
 
 配置方式 (二选一, config.yaml 优先):
-    1) config.yaml 的 tgfs 段 (推荐, 见配置文件注释):
+    1) config.yaml 的 telegram 段 (推荐, 与 private_file_channel 同级):
         botchat:
           - "显示名1:chat_id1"
           - name: 显示名2
@@ -68,11 +68,11 @@ def _parse_botchat_env() -> List[Tuple[str, int]]:
 
 
 def _parse_botchat_config() -> List[Tuple[str, int]]:
-    """从 config.yaml (tgfs.botchat) 读取虚拟目录配置, 优先于环境变量"""
+    """从 config.yaml (telegram.botchat) 读取虚拟目录配置, 优先于环境变量"""
     try:
         from tgfs.config import get_config
 
-        return [(item.name, item.chat_id) for item in get_config().tgfs.botchat]
+        return [(item.name, item.chat_id) for item in get_config().telegram.botchat]
     except Exception as e:
         logger.debug(f"Read botchat from config.yaml failed: {e}")
         return []
