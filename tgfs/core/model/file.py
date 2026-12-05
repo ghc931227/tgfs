@@ -76,8 +76,10 @@ class TGFSFileVersion:
         return TGFSFileVersion(
             id=data["id"],
             updated_at=updated_at,
-            message_ids=message_ids,
-            part_sizes=[],  # part sizes are not serialized
+            # 恢复序列化的总大小 (to_dict 写了 size 字段, 但上游 from_dict 忘了读回,
+            # 导致服务重启后所有文件 size 丢失变 -1/0, WebDAV 返回错误 Content-Length)
+            _size=data.get("size", INVALID_FILE_SIZE),
+            part_sizes=[],
         )
 
     def set_invalid(self):
