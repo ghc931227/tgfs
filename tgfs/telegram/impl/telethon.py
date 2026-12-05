@@ -11,7 +11,7 @@ from telethon import types as tlt
 from telethon.errors import SessionPasswordNeededError
 from telethon.helpers import TotalList
 from telethon.sessions import StringSession
-from telethon.tl.types import InputDocumentFileLocation, PeerChannel
+from telethon.tl.types import InputDocumentFileLocation, PeerChannel, PeerUser
 
 from tgfs.config import Config
 from tgfs.errors import TechnicalError, UnDownloadableMessage
@@ -275,9 +275,13 @@ class TelethonAPI(ITDLibClient):
         return SendMessageResp(message_id=message.id)
 
     async def download_file(self, req: DownloadFileReq) -> DownloadFileResp:
-        messages = await self.__get_messages(
-            entity=PeerChannel(channel_id=req.chat), ids=[req.message_id]
-        )
+        # 虚拟目录约定: chat id 为负数时表示用户/bot 私聊 (PeerUser),
+        # 正数仍为频道 (PeerChannel)。供 TGFS_BOTCHAT 虚拟目录使用。
+        if req.chat < 0:
+            entity = PeerUser(user_id=-req.chat)
+        else:
+            entity = PeerChannel(channel_id=req.chat)
+        messages = await self.__get_messages(entity=entity, ids=[req.message_id])
         message = self._transform_messages([messages[0]])[0]
 
         if not message or not (document := message.document):

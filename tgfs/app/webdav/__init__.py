@@ -6,6 +6,7 @@ from tgfs.app.fs_cache import FSCache, gfc
 from tgfs.app.utils import split_global_path
 from tgfs.core import Clients
 
+from .botchat import create_botchat_folders
 from .folder import Folder, RootFolder
 
 
@@ -17,7 +18,19 @@ async def _get_member(path: str, clients: Clients) -> Optional[Member]:
         }
         for client_name, folder in folders.items():
             gfc[client_name].set("/", folder)
+        # 虚拟目录 (TGFS_BOTCHAT): 挂在根目录下, 与各频道目录并列
+        folders.update(create_botchat_folders(clients))
         return RootFolder(folders)
+
+    # 虚拟目录路由: 第一段路径命中虚拟目录名时, 走虚拟目录解析 (只读, 不走元数据)
+    botchat_folders = create_botchat_folders(clients)
+    first_segment = path.strip("/").split("/", 1)[0]
+    if first_segment in botchat_folders:
+        folder = botchat_folders[first_segment]
+        sub_path = path.strip("/")[len(first_segment):].lstrip("/")
+        if not sub_path:
+            return folder
+        return await folder.member(sub_path)
 
     client_name, sub_path = split_global_path(path)
     cache = gfc[client_name]
