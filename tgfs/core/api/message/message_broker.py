@@ -6,7 +6,7 @@ from typing import List, Optional, Set
 
 from tgfs.config import get_config
 from tgfs.reqres import GetMessagesReq, GetMessagesResp, MessageResp
-from tgfs.telegram.interface import TDLibApi
+from tgfs.telegram.interface import ITDLibClient, TDLibApi
 from tgfs.utils.message_cache import channel_cache
 
 DELAY = 0.5
@@ -55,12 +55,19 @@ class MessageBroker:
 
         ids: Set[int] = reduce(lambda full, req: full.union(req.ids), requests, set())
 
+        # 本地部署补丁: bot 无法读取频道中"用户账号发的消息"(Telegram API 限制,
+        # 只能读 bot 自己发的)。配置了 account 时优先用账号拉消息,
+        # 否则 _validate_fv 会把所有用户上传文件的版本误判为无效 (size 变 -1)。
+        clients: List[ITDLibClient] = []
+        if self.tdlib.account is not None:
+            clients.append(self.tdlib.account)
+        clients.extend(self.tdlib.bots)
+
         e: Optional[Exception] = None
-        bot = self.tdlib.next_bot
-        for i in range(BOTS_COUNT):
+        for client in clients:
             try:
 
-                messages = await bot.get_messages(
+                messages = await client.get_messages(
                     GetMessagesReq(
                         chat=self.private_file_channel, message_ids=tuple(ids)
                     )
@@ -80,16 +87,15 @@ class MessageBroker:
                 pass
             except Exception as ex:
                 e = ex
-                me = await bot.get_me()
+                me = await client.get_me()
                 logger.error(
-                    f"{me.name} failed to get messages: {ex}, retrying with next bot..."
+                    f"{me.name} failed to get messages: {ex}, retrying with next client..."
                 )
-                bot = self.tdlib.next_bot
         if not e:
             return
 
         logger.error(
-            "All bots failed to get messages, propagating exception to all requests."
+            "All clients failed to get messages, propagating exception to all requests."
         )
         for request in requests:
             if e and not request.future.done():
