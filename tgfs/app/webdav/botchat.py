@@ -6,8 +6,14 @@ WebDAV 只读目录:
   - 目录列表 = 该对话中的 document 消息 (文件名 = <消息ID>-<原始文件名>)
   - 下载 = 用用户账号登录态按需流式拉取, 不落盘、不转存、不占双份流量
 
-配置方式 (在 serve.sh 中 export):
-    TGFS_BOTCHAT="显示名1:chat_id1,显示名2:chat_id2"
+配置方式 (二选一, config.yaml 优先):
+    1) config.yaml 的 tgfs 段 (推荐, 见配置文件注释):
+        botchat:
+          - "显示名1:chat_id1"
+          - name: 显示名2
+            chat_id: 123456
+    2) serve.sh 中 export 环境变量 (后备方式):
+        TGFS_BOTCHAT="显示名1:chat_id1,显示名2:chat_id2"
 
 chat_id 约定:
     - 正数   -> 频道 (PeerChannel)
@@ -59,6 +65,17 @@ def _parse_botchat_env() -> List[Tuple[str, int]]:
         except ValueError:
             logger.warning(f"Ignoring invalid TGFS_BOTCHAT chat id: {item!r}")
     return result
+
+
+def _parse_botchat_config() -> List[Tuple[str, int]]:
+    """从 config.yaml (tgfs.botchat) 读取虚拟目录配置, 优先于环境变量"""
+    try:
+        from tgfs.config import get_config
+
+        return [(item.name, item.chat_id) for item in get_config().tgfs.botchat]
+    except Exception as e:
+        logger.debug(f"Read botchat from config.yaml failed: {e}")
+        return []
 
 
 class _Entry:
@@ -261,11 +278,13 @@ class BotChatFolder(Folder):
 
 def create_botchat_folders(clients) -> Dict[str, BotChatFolder]:
     """
-    读取 TGFS_BOTCHAT 环境变量, 构造虚拟目录。
+    构造虚拟对话目录。配置来源 (config.yaml 的 tgfs.botchat 优先):
+      1) config.yaml -> tgfs.botchat (推荐)
+      2) TGFS_BOTCHAT 环境变量 (后备)
     需要 account (用户账号) 已配置 —— bot 无法读取用户私聊。
     返回 {显示名: BotChatFolder}; 未配置返回空 dict。
     """
-    pairs = _parse_botchat_env()
+    pairs = _parse_botchat_config() or _parse_botchat_env()
     if not pairs:
         return {}
 

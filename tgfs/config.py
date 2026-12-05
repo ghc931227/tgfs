@@ -157,6 +157,29 @@ class ServerConfig:
 
 
 @dataclass
+class BotChatItemConfig:
+    """虚拟对话目录配置 (本部署新增): 把一个 Telegram 对话挂载为 WebDAV 只读目录
+
+    YAML 中支持两种写法:
+      字符串: "显示名:chat_id"      (与 TGFS_BOTCHAT 环境变量格式一致)
+      字典:   {name: 显示名, chat_id: 数字}
+    chat_id 约定: 正数 = 频道(PeerChannel); 负数 = 用户/bot 私聊(PeerUser)
+    """
+
+    name: str
+    chat_id: int
+
+    @classmethod
+    def from_dict(cls, data) -> Self:
+        if isinstance(data, str):
+            name, _, chat_id = data.rpartition(":")
+            if not name or not chat_id.lstrip("-"):
+                raise ValueError(f"Invalid botchat item: {data!r}")
+            return cls(name=name.strip(), chat_id=int(chat_id.strip()))
+        return cls(name=data["name"], chat_id=int(data["chat_id"]))
+
+
+@dataclass
 class TGFSConfig:
     users: dict[str, UserConfig]
     download: DownloadConfig
@@ -164,6 +187,7 @@ class TGFSConfig:
     jwt: JWTConfig
     metadata: Dict[str, MetadataConfig]
     server: ServerConfig
+    botchat: List[BotChatItemConfig] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data: Dict) -> Self:
@@ -185,6 +209,10 @@ class TGFSConfig:
                 k: MetadataConfig.from_dict(v) for k, v in metadata_config.items()
             },
             server=ServerConfig.from_dict(data["server"]),
+            botchat=[
+                BotChatItemConfig.from_dict(item)
+                for item in data.get("botchat", [])
+            ],
         )
 
 
