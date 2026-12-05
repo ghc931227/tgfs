@@ -24,6 +24,9 @@ VIDEO_EXTENSIONS = frozenset(
 @dataclass
 class ScannerState:
     last_message_ids: Dict[str, int] = field(default_factory=dict)
+    # 已成功导入的消息 ID (按元数据名分组), 用于幂等:
+    # 服务重启/扫描轮次中断后重扫同一区间时, 跳过已导入的消息, 避免产生重复文件
+    imported_message_ids: Dict[str, set] = field(default_factory=dict)
 
     @classmethod
     def load(cls, path: str) -> "ScannerState":
@@ -31,7 +34,13 @@ class ScannerState:
             return cls()
         with open(path, "r") as f:
             data = yaml.safe_load(f) or {}
-        return cls(last_message_ids=data.get("last_message_ids", {}))
+        return cls(
+            last_message_ids=data.get("last_message_ids", {}),
+            imported_message_ids={
+                k: set(v)
+                for k, v in (data.get("imported_message_ids") or {}).items()
+            },
+        )
 
     def save(self, path: str) -> None:
         if not path:
@@ -39,7 +48,16 @@ class ScannerState:
         if directory := os.path.dirname(path):
             os.makedirs(directory, exist_ok=True)
         with open(path, "w") as f:
-            yaml.safe_dump({"last_message_ids": self.last_message_ids}, f)
+            yaml.safe_dump(
+                {
+                    "last_message_ids": self.last_message_ids,
+                    "imported_message_ids": {
+                        k: sorted(v)
+                        for k, v in self.imported_message_ids.items()
+                    },
+                },
+                f,
+            )
 
 
 def _safe_filename(name: str) -> str:
@@ -133,6 +151,12 @@ async def scan_once(clients: Clients, config: Config, state: ScannerState) -> bo
                 message.message_id,
             )
 
+            # 幂等保护: 该消息已导入过则跳过 (重启/中断后重扫时防重复)
+            if message.message_id in state.imported_message_ids.get(
+                state_key, set()
+            ):
+                continue
+
             if not _message_matches(message, scanner_config.include_mime_prefixes):
                 continue
 
@@ -162,6 +186,11 @@ async def scan_once(clients: Clients, config: Config, state: ScannerState) -> bo
             )
             if client.name in gfc:
                 gfc[client.name].reset(folder)
+            # 导入成功后立即记录并落盘, 即使进程被强杀也不会重复导入
+            state.imported_message_ids.setdefault(state_key, set()).add(
+                message.message_id
+            )
+            state.save(scanner_config.state_file)
             changed = True
 
     return changed
@@ -176,10 +205,10 @@ async def run_scanner(clients: Clients, config: Config) -> None:
     state = ScannerState.load(scanner_config.state_file)
     while True:
         try:
-            if await scan_once(clients, config, state):
-                state.save(scanner_config.state_file)
-            else:
-                state.save(scanner_config.state_file)
+            await scan_once(clients, config, state)
         except Exception:
             logger.exception("Telegram channel scanner failed")
+            # 异常时也保存进度, 避免下一轮从旧位置重扫
+            # (已导入的消息 ID 也在 state 里, 重扫也不会产生重复)
+            state.save(scanner_config.state_file)
         await asyncio.sleep(scanner_config.interval_seconds)
