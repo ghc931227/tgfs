@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import math
 import os
 from typing import List, Optional, Sequence
 
@@ -285,30 +286,83 @@ class TelethonAPI(ITDLibClient):
 
         bytes_to_read = req.end - req.begin + 1
 
-        async def chunks():
-            rest = bytes_to_read
+        if req.end < req.begin:
+            raise TechnicalError(
+                f"Invalid range: end must be greater than or equal to begin, got begin={req.begin} end={req.end}"
+            )
 
-            if req.end < req.begin:
-                raise TechnicalError(
-                    f"Invalid range: end must be greater than or equal to begin, got begin={req.begin} end={req.end}"
-                )
+        file_loc = InputDocumentFileLocation(
+            id=document.id,
+            access_hash=document.access_hash,
+            file_reference=document.file_reference,
+            thumb_size="",
+        )
 
+        # ---- 并行分段预取 (本地部署补丁, 参考 Xyvran fork 思路) ----
+        # 把整个 [begin, end] 范围切成 piece_size 大小的分段,
+        # 最多 parallel 个分段同时从 Telegram 拉取, 按序流式输出。
+        # 播放器顺序读流时相当于流水线预读, 显著降低卡顿。
+        # 可用环境变量调: TGFS_DOWNLOAD_PARALLEL (并发数, 默认4),
+        #                 TGFS_DOWNLOAD_PIECE_CHUNKS (每段块数, 默认8, 8MB/段)
+        parallel = max(1, int(os.environ.get("TGFS_DOWNLOAD_PARALLEL", "4")))
+        piece_chunks = max(1, int(os.environ.get("TGFS_DOWNLOAD_PIECE_CHUNKS", "8")))
+        piece_size = chunk_size * piece_chunks
+        total_pieces = math.ceil(bytes_to_read / piece_size)
+
+        async def download_piece(piece_index: int) -> list:
+            """Download one contiguous piece of the range, verify length."""
+            start = req.begin + piece_index * piece_size
+            remaining = bytes_to_read - piece_index * piece_size
+            n_chunks = min(piece_chunks, math.ceil(remaining / chunk_size))
+            expected = min(piece_size, remaining)
+            buf = []
+            got = 0
             async for chunk in self._client.iter_download(
-                file=InputDocumentFileLocation(
-                    id=document.id,
-                    access_hash=document.access_hash,
-                    file_reference=document.file_reference,
-                    thumb_size="",
-                ),
+                file=file_loc,
+                offset=start,
                 chunk_size=chunk_size,
-                offset=req.begin,
+                request_size=chunk_size,
+                limit=n_chunks,
             ):
-                if len(chunk) > rest:
-                    chunk = chunk[:rest]
-                yield chunk
-                rest -= len(chunk)
-                if rest <= 0:
-                    break
+                data = bytes(chunk)
+                buf.append(data)
+                got += len(data)
+            if got < expected:
+                raise TechnicalError(
+                    f"Short read on piece {piece_index}: got {got}/{expected} bytes"
+                )
+            return buf
+
+        async def chunks():
+            queue: asyncio.Queue = asyncio.Queue(maxsize=parallel + 2)
+
+            async def producer():
+                try:
+                    for i in range(total_pieces):
+                        await queue.put(await download_piece(i))
+                    await queue.put(None)
+                except Exception as e:
+                    await queue.put(e)
+
+            task = asyncio.create_task(producer())
+            emitted = 0
+            try:
+                while True:
+                    item = await queue.get()
+                    if item is None:
+                        break
+                    if isinstance(item, Exception):
+                        raise item
+                    for chunk in item:
+                        rest = bytes_to_read - emitted
+                        if rest <= 0:
+                            break
+                        if len(chunk) > rest:
+                            chunk = chunk[:rest]
+                        yield chunk
+                        emitted += len(chunk)
+            finally:
+                task.cancel()
 
         return DownloadFileResp(chunks=chunks(), size=bytes_to_read)
 
