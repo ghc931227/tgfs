@@ -119,6 +119,21 @@ def _unique_name(ops: Ops, folder: str, name: str, message_id: int) -> str:
     return _safe_filename(f"{root}-{message_id}{ext}")
 
 
+async def _mkdirs(ops: Ops, path: str, client_name: str = None) -> None:
+    """逐级创建目录。
+    注: 上游 Ops.mkdir(parents=True) 有 bug —— 它先 cd(dirname) 再建父目录,
+    多级父目录不存在时直接抛异常, 因此这里一级一级建。"""
+    parts = [p for p in path.split("/") if p]
+    for i in range(1, len(parts) + 1):
+        partial = "/" + "/".join(parts[:i])
+        try:
+            ops.cd(partial)
+        except FileOrDirectoryDoesNotExist:
+            await ops.mkdir(partial, parents=False)
+            if client_name and client_name in gfc:
+                gfc[client_name].reset(os.path.dirname(partial) or "/")
+
+
 async def _ensure_folder(ops: Ops, folder: str, client_name: str = None) -> None:
     """确保目录存在; 若新建了目录, 同步失效 WebDAV 目录缓存(父级两级)"""
     if folder == "/":
@@ -126,13 +141,7 @@ async def _ensure_folder(ops: Ops, folder: str, client_name: str = None) -> None
     try:
         ops.cd(folder)
     except FileOrDirectoryDoesNotExist:
-        await ops.mkdir(folder.rstrip("/"), parents=True)
-        if client_name and client_name in gfc:
-            parent = os.path.dirname(folder.rstrip("/")) or "/"
-            gfc[client_name].reset(parent)
-            gparent = os.path.dirname(parent)
-            if gparent and gparent != parent:
-                gfc[client_name].reset(gparent)
+        await _mkdirs(ops, folder, client_name)
 
 
 def _archive_subdir(
@@ -253,16 +262,51 @@ async def scan_once(clients: Clients, config: Config, state: ScannerState) -> bo
     return changed
 
 
+def _load_date_cache(path: str) -> Dict[int, str]:
+    try:
+        with open(path, "r") as f:
+            return {int(k): v for k, v in json.load(f).items()}
+    except Exception:
+        return {}
+
+
+def _save_date_cache(cache: Dict[int, str], path: str) -> None:
+    try:
+        d = os.path.dirname(path)
+        if d:
+            os.makedirs(d, exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({str(k): v for k, v in cache.items()}, f)
+        os.replace(tmp, path)
+    except Exception:
+        logger.exception("Save archive date cache failed")
+
+
 async def _fetch_message_dates(
-    client, ids: List[int]
+    client,
+    ids: List[int],
+    cache: Dict[int, str] = None,
+    cache_path: str = None,
 ) -> Dict[int, datetime.datetime]:
     """批量获取消息日期 (每批 100 个, 防 flood)。
     经典模式导入的文件其 message_id 指向 FD 描述消息 (JSON 文本),
-    会解析出内层真实文件消息 ID, 追溯其真实日期。"""
+    会解析出内层真实文件消息 ID, 追溯其真实日期。
+    cache/cache_path: 本地日期缓存 (JSON), 避免重启后重复拉取。"""
     dates: Dict[int, datetime.datetime] = {}
+    todo: List[int] = []
+    for mid in ids:
+        if cache is not None and mid in cache:
+            try:
+                dates[mid] = datetime.datetime.fromisoformat(cache[mid])
+                continue
+            except Exception:
+                pass
+        todo.append(mid)
+
     inner_ids: Dict[int, int] = {}  # FD 消息 ID -> 内层文件消息 ID
-    for i in range(0, len(ids), 100):
-        batch = ids[i : i + 100]
+    for i in range(0, len(todo), 100):
+        batch = todo[i : i + 100]
         try:
             msgs = await client.message_api.get_messages(batch)
         except Exception:
@@ -271,7 +315,10 @@ async def _fetch_message_dates(
         for mid, m in zip(batch, msgs or []):
             if not m:
                 continue
-            dates[mid] = m.date
+            if m.date:
+                dates[mid] = m.date
+                if cache is not None:
+                    cache[mid] = m.date.isoformat()
             text = (m.text or "").lstrip()
             if text.startswith("{"):
                 try:
@@ -281,6 +328,8 @@ async def _fetch_message_dates(
                         inner_ids[mid] = int(fids[0])
                 except Exception:
                     pass
+        if cache is not None and cache_path:
+            _save_date_cache(cache, cache_path)
     if inner_ids:
         unique_inner = list(set(inner_ids.values()))
         inner_dates: Dict[int, datetime.datetime] = {}
@@ -291,11 +340,15 @@ async def _fetch_message_dates(
             except Exception:
                 continue
             for mid, m in zip(batch, msgs or []):
-                if m:
+                if m and m.date:
                     inner_dates[mid] = m.date
         for fd_id, file_id in inner_ids.items():
             if inner_dates.get(file_id):
                 dates[fd_id] = inner_dates[file_id]
+                if cache is not None:
+                    cache[fd_id] = inner_dates[file_id].isoformat()
+        if cache is not None and cache_path:
+            _save_date_cache(cache, cache_path)
     return dates
 
 
@@ -327,7 +380,13 @@ async def archive_existing_by_date(clients: Clients, config: Config) -> int:
             "Date archive: migrating %s loose files under %s (%s)",
             len(items), folder, channel_id,
         )
-        dates = await _fetch_message_dates(client, [mid for _, mid in items])
+        cache_path = os.path.join(
+            os.path.dirname(scanner_config.state_file) or ".",
+            "archive-date-cache.json",
+        )
+        dates = await _fetch_message_dates(
+            client, [mid for _, mid in items], _load_date_cache(cache_path), cache_path
+        )
 
         moved = 0
         moved_dirs = set()
@@ -343,7 +402,8 @@ async def archive_existing_by_date(clients: Clients, config: Config) -> int:
                 try:
                     dest = ops.cd(dest_path)
                 except FileOrDirectoryDoesNotExist:
-                    dest = await ops.mkdir(dest_path.rstrip("/"), parents=True)
+                    await _mkdirs(ops, dest_path, client.name)
+                    dest = ops.cd(dest_path)
                 # 重名保护: 目标目录已有同名文件时追加消息 ID 后缀
                 name = fr.name
                 if any(f.name == name for f in dest.files):
