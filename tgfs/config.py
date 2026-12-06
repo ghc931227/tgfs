@@ -50,6 +50,15 @@ class ScannerConfig:
     target_folder: str = "/"
     state_file: str = "scanner-state.yaml"
     include_mime_prefixes: List[str] = field(default_factory=lambda: ["video/"])
+    # 本部署补丁: 元数据批量提交, 每 N 个导入文件才更新一次置顶 metadata.json
+    # (导入的文件本身不再发 FD 描述消息, 见 tgfs/core/api/file_desc.py 惰性 FD 补丁)
+    # 1 = 每个文件都提交 (上游行为); 值越大扫描越快, 但中断时未提交的进度要重扫
+    push_batch_size: int = 100
+    # 本部署补丁: 按日期归档。开启后导入的文件不再堆在 target_folder 根目录,
+    # 而是放进 "<target_folder>/<YYYY>/<mm>" 两级子目录 (按消息日期, 北京时间)
+    archive_by_date: bool = False
+    # 归档所用日期的时区 (UTC 偏移小时数), 默认北京时间 UTC+8
+    archive_timezone: int = 8
 
     @classmethod
     def from_dict(cls, data: Optional[dict]) -> Self:
@@ -62,6 +71,9 @@ class ScannerConfig:
             target_folder=data.get("target_folder", "/"),
             state_file=expand_path(data.get("state_file", "scanner-state.yaml")),
             include_mime_prefixes=data.get("include_mime_prefixes", ["video/"]),
+            push_batch_size=max(1, int(data.get("push_batch_size", 100))),
+            archive_by_date=bool(data.get("archive_by_date", False)),
+            archive_timezone=int(data.get("archive_timezone", 8)),
         )
 
 

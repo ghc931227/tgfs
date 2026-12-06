@@ -1,11 +1,12 @@
 import asyncio
 import datetime
+import json
 import logging
 import mimetypes
 import os
 import re
 from dataclasses import dataclass, field
-from typing import Dict
+from typing import Dict, List, Tuple
 
 import yaml
 
@@ -118,13 +119,31 @@ def _unique_name(ops: Ops, folder: str, name: str, message_id: int) -> str:
     return _safe_filename(f"{root}-{message_id}{ext}")
 
 
-async def _ensure_folder(ops: Ops, folder: str) -> None:
+async def _ensure_folder(ops: Ops, folder: str, client_name: str = None) -> None:
+    """确保目录存在; 若新建了目录, 同步失效 WebDAV 目录缓存(父级两级)"""
     if folder == "/":
         return
     try:
         ops.cd(folder)
     except FileOrDirectoryDoesNotExist:
         await ops.mkdir(folder.rstrip("/"), parents=True)
+        if client_name and client_name in gfc:
+            parent = os.path.dirname(folder.rstrip("/")) or "/"
+            gfc[client_name].reset(parent)
+            gparent = os.path.dirname(parent)
+            if gparent and gparent != parent:
+                gfc[client_name].reset(gparent)
+
+
+def _archive_subdir(
+    message_date: datetime.datetime, tz_offset_hours: int, base_folder: str
+) -> str:
+    """按消息日期 (换算到指定时区) 计算归档子目录 <base>/YYYY/mm"""
+    tz = datetime.timezone(datetime.timedelta(hours=tz_offset_hours))
+    local = (message_date or datetime.datetime.now(datetime.timezone.utc)).astimezone(
+        tz
+    )
+    return f"{base_folder.rstrip('/')}/{local.strftime('%Y')}/{local.strftime('%m')}"
 
 
 async def scan_once(clients: Clients, config: Config, state: ScannerState) -> bool:
@@ -145,55 +164,212 @@ async def scan_once(clients: Clients, config: Config, state: ScannerState) -> bo
         last_id = state.last_message_ids.get(state_key, 0)
         messages = await client.message_api.get_history(last_id, scanner_config.limit)
 
-        for message in messages:
+        # -------------------------------------------------------------
+        # 本部署补丁: 元数据批量提交 + 惰性 FD
+        #   - 惰性 FD: 导入不再往频道发 FD 描述消息 (见 file_desc.py 补丁)
+        #   - 批量提交: 每 push_batch_size 个文件才更新一次置顶 metadata.json
+        # 进度 (last_message_ids / imported_message_ids) 只在元数据成功提交后
+        # 才落盘; 中断时未提交的文件下轮重扫, 且惰性 FD 模式下重扫不产生垃圾消息
+        # -------------------------------------------------------------
+        push_batch = max(1, scanner_config.push_batch_size)
+        pending_ids: list[int] = []       # 已导入但尚未提交的消息 ID
+        batch_max_id = 0                  # 本批已处理到的最大消息 ID
+        flushed_max_id = last_id          # 已成功提交到的消息 ID
+
+        async def _commit() -> None:
+            """提交元数据 (如有脏数据), 成功后推进并落盘扫描进度"""
+            nonlocal pending_ids, batch_max_id, flushed_max_id, changed
+            await client.metadata_api.flush()
+            flushed_max_id = max(flushed_max_id, batch_max_id)
             state.last_message_ids[state_key] = max(
-                state.last_message_ids.get(state_key, 0),
-                message.message_id,
+                state.last_message_ids.get(state_key, 0), flushed_max_id
             )
-
-            # 幂等保护: 该消息已导入过则跳过 (重启/中断后重扫时防重复)
-            if message.message_id in state.imported_message_ids.get(
-                state_key, set()
-            ):
-                continue
-
-            if not _message_matches(message, scanner_config.include_mime_prefixes):
-                continue
-
-            if not message.document:
-                continue
-
-            filename = _unique_name(
-                ops,
-                folder,
-                _name_from_message(message),
-                message.message_id,
-            )
-            remote = os.path.join(folder, filename).replace("\\", "/")
-            logger.info(
-                "Importing Telegram message %s from channel %s as %s",
-                message.message_id,
-                channel_id,
-                remote,
-            )
-            await ops.import_from_existing_file_message(
-                MessageRespWithDocument(
-                    message_id=message.message_id,
-                    document=message.document,
-                    text=message.text,
-                ),
-                remote,
-            )
-            if client.name in gfc:
-                gfc[client.name].reset(folder)
-            # 导入成功后立即记录并落盘, 即使进程被强杀也不会重复导入
-            state.imported_message_ids.setdefault(state_key, set()).add(
-                message.message_id
-            )
+            if pending_ids:
+                state.imported_message_ids.setdefault(state_key, set()).update(
+                    pending_ids
+                )
+                pending_ids = []
+                changed = True
             state.save(scanner_config.state_file)
-            changed = True
+
+        client.metadata_api.set_push_deferred(True)
+        try:
+            for message in messages:
+                batch_max_id = max(batch_max_id, message.message_id)
+
+                # 幂等保护: 该消息已导入过则跳过 (重启/中断后重扫时防重复)
+                if message.message_id in state.imported_message_ids.get(
+                    state_key, set()
+                ):
+                    continue
+
+                if not _message_matches(message, scanner_config.include_mime_prefixes):
+                    continue
+
+                if not message.document:
+                    continue
+
+                # 日期归档: 文件落到 <target>/<YYYY>/<mm> (按消息日期)
+                if scanner_config.archive_by_date:
+                    dest_folder = _archive_subdir(
+                        message.date, scanner_config.archive_timezone, folder
+                    )
+                    await _ensure_folder(ops, dest_folder, client.name)
+                else:
+                    dest_folder = folder
+
+                filename = _unique_name(
+                    ops,
+                    dest_folder,
+                    _name_from_message(message),
+                    message.message_id,
+                )
+                remote = os.path.join(dest_folder, filename).replace("\\", "/")
+                logger.info(
+                    "Importing Telegram message %s from channel %s as %s",
+                    message.message_id,
+                    channel_id,
+                    remote,
+                )
+                await ops.import_from_existing_file_message(
+                    MessageRespWithDocument(
+                        message_id=message.message_id,
+                        document=message.document,
+                        text=message.text,
+                    ),
+                    remote,
+                )
+                if client.name in gfc:
+                    gfc[client.name].reset(dest_folder)
+                pending_ids.append(message.message_id)
+                if len(pending_ids) >= push_batch:
+                    await _commit()
+        finally:
+            try:
+                await _commit()  # 收尾: 提交剩余未提交的导入 (若有)
+            finally:
+                client.metadata_api.set_push_deferred(False)
 
     return changed
+
+
+async def _fetch_message_dates(
+    client, ids: List[int]
+) -> Dict[int, datetime.datetime]:
+    """批量获取消息日期 (每批 100 个, 防 flood)。
+    经典模式导入的文件其 message_id 指向 FD 描述消息 (JSON 文本),
+    会解析出内层真实文件消息 ID, 追溯其真实日期。"""
+    dates: Dict[int, datetime.datetime] = {}
+    inner_ids: Dict[int, int] = {}  # FD 消息 ID -> 内层文件消息 ID
+    for i in range(0, len(ids), 100):
+        batch = ids[i : i + 100]
+        try:
+            msgs = await client.message_api.get_messages(batch)
+        except Exception:
+            logger.exception("Fetch message dates failed for batch %s..%s", batch[0], batch[-1])
+            continue
+        for mid, m in zip(batch, msgs or []):
+            if not m:
+                continue
+            dates[mid] = m.date
+            text = (m.text or "").lstrip()
+            if text.startswith("{"):
+                try:
+                    data = json.loads(text)
+                    fids = (data.get("versions") or [{}])[0].get("message_ids") or []
+                    if fids:
+                        inner_ids[mid] = int(fids[0])
+                except Exception:
+                    pass
+    if inner_ids:
+        unique_inner = list(set(inner_ids.values()))
+        inner_dates: Dict[int, datetime.datetime] = {}
+        for i in range(0, len(unique_inner), 100):
+            batch = unique_inner[i : i + 100]
+            try:
+                msgs = await client.message_api.get_messages(batch)
+            except Exception:
+                continue
+            for mid, m in zip(batch, msgs or []):
+                if m:
+                    inner_dates[mid] = m.date
+        for fd_id, file_id in inner_ids.items():
+            if inner_dates.get(file_id):
+                dates[fd_id] = inner_dates[file_id]
+    return dates
+
+
+async def archive_existing_by_date(clients: Clients, config: Config) -> int:
+    """本部署补丁: 日期归档迁移。
+    把 target_folder 根目录下散落的已索引文件移动到 <YYYY>/<mm> 子目录
+    (按消息日期)。只改本地内存元数据树 + 一次置顶 metadata.json 提交,
+    不产生任何 Telegram 消息、不重新上传文件。
+    幂等: 根目录没有散落文件时零开销直接跳过, 因此每轮扫描都执行也安全。"""
+    scanner_config = config.tgfs.scanner
+    if not scanner_config.archive_by_date:
+        return 0
+    total = 0
+    for channel_id in config.telegram.private_file_channel:
+        metadata_cfg = config.tgfs.metadata[channel_id]
+        client = clients[metadata_cfg.name]
+        ops = Ops(client)
+        folder = scanner_config.target_folder
+        if not folder.startswith("/"):
+            folder = f"/{folder}"
+        folder = folder.rstrip("/") or "/"
+
+        root_dir = ops.cd(folder)
+        if not root_dir.files:
+            continue
+
+        items = [(fr, fr.message_id) for fr in list(root_dir.files)]
+        logger.info(
+            "Date archive: migrating %s loose files under %s (%s)",
+            len(items), folder, channel_id,
+        )
+        dates = await _fetch_message_dates(client, [mid for _, mid in items])
+
+        moved = 0
+        moved_dirs = set()
+        client.metadata_api.set_push_deferred(True)
+        try:
+            for fr, mid in items:
+                dt = dates.get(mid)
+                if not dt:
+                    continue
+                dest_path = _archive_subdir(
+                    dt, scanner_config.archive_timezone, folder
+                )
+                try:
+                    dest = ops.cd(dest_path)
+                except FileOrDirectoryDoesNotExist:
+                    dest = await ops.mkdir(dest_path.rstrip("/"), parents=True)
+                # 重名保护: 目标目录已有同名文件时追加消息 ID 后缀
+                name = fr.name
+                if any(f.name == name for f in dest.files):
+                    root_, ext = os.path.splitext(name)
+                    name = f"{root_}-{mid}{ext}"
+                root_dir.files.remove(fr)
+                fr.name = name
+                fr.location = dest
+                dest.files.append(fr)
+                moved += 1
+                moved_dirs.add(dest_path)
+            if moved:
+                await client.metadata_api.flush()  # 强制真实提交到置顶消息
+        finally:
+            client.metadata_api.set_push_deferred(False)
+
+        if moved:
+            total += moved
+            logger.info("Date archive: moved %s files under %s", moved, folder)
+            if client.name in gfc:
+                gfc[client.name].reset(folder)
+                for d in moved_dirs:
+                    gfc[client.name].reset(d)
+                    parent = os.path.dirname(d.rstrip("/")) or "/"
+                    gfc[client.name].reset(parent)
+    return total
 
 
 async def run_scanner(clients: Clients, config: Config) -> None:
@@ -205,6 +381,13 @@ async def run_scanner(clients: Clients, config: Config) -> None:
     state = ScannerState.load(scanner_config.state_file)
     while True:
         try:
+            # 日期归档迁移: 把根目录散落的已索引文件移入 YYYY/mm (幂等, 每轮检查)
+            try:
+                moved = await archive_existing_by_date(clients, config)
+                if moved:
+                    logger.info("Date archive moved %s files in this round", moved)
+            except Exception:
+                logger.exception("Date archive migration failed")
             await scan_once(clients, config, state)
         except Exception:
             logger.exception("Telegram channel scanner failed")
