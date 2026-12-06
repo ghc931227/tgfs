@@ -33,6 +33,10 @@ async def _get_member(path: str, clients: Clients) -> Optional[Member]:
         return await folder.member(sub_path)
 
     client_name, sub_path = split_global_path(path)
+    # 本部署补丁: 未知的首段路径 (如客户端探测的 /.screenshot 等隐藏文件)
+    # 返回 404 而不是抛 KeyError 500
+    if client_name not in gfc:
+        return None
     cache = gfc[client_name]
     normalized_sub_path = f"/{sub_path.lstrip('/')}" if sub_path else "/"
 

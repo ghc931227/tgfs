@@ -46,6 +46,28 @@ class FileDescApi:
     async def append_file_version(
         self, file_msg: FileMessage, fr: Optional[TGFSFileRef] = None
     ) -> FDRepositoryResp:
+        # 本部署补丁 (惰性 FD / 内联模式):
+        # 导入频道里已存在的文件消息时, 不再为它发送一条新的 FD 描述消息,
+        # 而是让元数据里的引用直接指向文件内容消息本身。
+        # 描述符在读取时由 tg_msg.py 的 get() 从文件消息现场合成。
+        # 好处: 批量导入(如 scanner 初扫)不再向频道灌入大量 JSON 文本消息。
+        if fr is None and isinstance(file_msg, FileMessageImported):
+            fd = TGFSFileDesc(name=file_msg.name)
+            fd.add_version_from_sent_file_message(
+                SentFileMessage(file_msg.message_id, file_msg.size)
+            )
+            return FDRepositoryResp(message_id=file_msg.message_id, fd=fd)
+
+        # 本部署补丁 (重导入幂等): 该文件消息已经是此文件的某个版本时直接跳过,
+        # 不追加重复版本、不写 FD 消息 (全量重扫时防止对已导入文件产生垃圾消息)
+        if fr is not None and isinstance(file_msg, FileMessageImported):
+            existing = await self.get_file_desc(fr)
+            if any(
+                file_msg.message_id in v.message_ids
+                for v in existing.versions.values()
+            ):
+                return FDRepositoryResp(message_id=fr.message_id, fd=existing)
+
         fd = await self.get_file_desc(fr) if fr else TGFSFileDesc(name=file_msg.name)
 
         if isinstance(file_msg, UploadableFileMessage | FileMessageImported):

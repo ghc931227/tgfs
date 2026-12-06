@@ -1,15 +1,18 @@
+import datetime
 import json
 import logging
 from itertools import chain
 from typing import Optional
+from uuid import uuid4
 
 from tgfs.core.api import MessageApi
-from tgfs.core.model import TGFSFileDesc, TGFSFileRef
+from tgfs.core.model import TGFSFileDesc, TGFSFileRef, TGFSFileVersion
 from tgfs.core.repository.interface import (
     FDRepositoryResp,
     IFDRepository,
 )
 from tgfs.errors import MessageNotFound
+from tgfs.reqres import SentFileMessage
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +34,13 @@ class TGMsgFDRepository(IFDRepository):
         # If file_content referer is provided, try to update the existing file_content descriptor.
         # But if the message is not found (probably got deleted manually), a new file_content descriptor will be created.
         try:
+            # 本部署补丁: 内联模式的 fr 直接指向文件内容消息(document)而非 FD 文本消息。
+            # document 消息不能就地改成 FD 文本 (会破坏文件内容消息),
+            # 此时退回经典模式: 新建一条专用 FD 消息, 由调用方更新引用的 message_id。
+            target = (await self._message_api.get_messages([fr.message_id]))[0]
+            if target is None or target.document:
+                return await self.save(fd)
+
             return FDRepositoryResp(
                 message_id=await self._message_api.edit_message_text(
                     message_id=fr.message_id, message=fd.to_json()
@@ -86,5 +96,23 @@ class TGMsgFDRepository(IFDRepository):
             )
             return TGFSFileDesc.empty(fr.name)
 
-        fd = TGFSFileDesc.from_dict(json.loads(message.text), name=fr.name)
+        # 本部署补丁 (惰性 FD / 内联模式): scanner 导入的文件不发送 FD 描述消息,
+        # 元数据里的引用直接指向文件内容消息本身 (document)。
+        # 读取时从文件消息现场合成描述符, 与经典模式 (FD JSON 文本消息) 完全兼容。
+        text = (message.text or "").strip()
+        if message.document and not text.startswith("{"):
+            fd = TGFSFileDesc(name=fr.name)
+            # part_sizes 留空, 由 _validate_fv 从实际消息补齐 (与经典路径一致)
+            # 注意: telethon 的 message.date 带时区, 模型内部统一用 naive datetime, 需去掉 tzinfo
+            msg_date = message.date.replace(tzinfo=None) if message.date else None
+            fv = TGFSFileVersion(
+                id=str(uuid4()),
+                updated_at=msg_date or datetime.datetime.now(),
+                message_ids=[fr.message_id],
+                _size=message.document.size,
+                part_sizes=[],
+            )
+            fd.add_version(fv)
+        else:
+            fd = TGFSFileDesc.from_dict(json.loads(text), name=fr.name)
         return await self._validate_fv(fd, include_all_versions)

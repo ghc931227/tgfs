@@ -1,4 +1,4 @@
-from typing import Dict
+from typing import Dict, Optional
 
 from tgfs.config import MetadataConfig, MetadataType
 from tgfs.core.api import DirectoryApi, FileApi, FileDescApi, MessageApi, MetaDataApi
@@ -20,11 +20,14 @@ class Client:
         message_api: MessageApi,
         file_api: FileApi,
         dir_api: DirectoryApi,
+        metadata_api: Optional[MetaDataApi] = None,
     ):
         self.name = name
         self.message_api = message_api
         self.file_api = file_api
         self.dir_api = dir_api
+        # 本部署补丁: 暴露 metadata_api, 供 scanner 做元数据批量提交 (defer/flush)
+        self.metadata_api = metadata_api
 
     @classmethod
     async def create(
@@ -73,6 +76,7 @@ class Client:
             message_api=message_api,
             file_api=file_api,
             dir_api=dir_api,
+            metadata_api=metadata_api,
         )
 
 
