@@ -248,7 +248,7 @@ class TelethonAPI(ITDLibClient):
         message = await self._client.edit_message(
             entity=PeerChannel(channel_id=req.chat),
             message=req.message_id,
-            text=req.message,
+            text=req.text,
         )
         await self._drop_byte_cache(req.chat, req.message_id)
         await self._refresh_cache(req.chat, req.message_id)
