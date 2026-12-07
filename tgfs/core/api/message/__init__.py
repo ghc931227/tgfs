@@ -141,14 +141,18 @@ class MessageApi(MessageBroker):
 
     @staticmethod
     def _size(begin: int, end: int) -> int:
-        return begin - end + 1
+        # 本地部署补丁: 原来写成 begin - end + 1, 恒为负数,
+        # is_big_file() 永远为假, 大文件并行下载从未生效。
+        return end - begin + 1
 
     async def download_file_parallel(self, message_id: int, begin: int, end: int):
-        # account + bots 都在 next_bot 轮换池里; 用池的大小决定切片数,
-        # 让所有客户端都参与大文件并行下载
+        # 本地部署补丁: 切片数仍按池大小分配 (多连接并行拉同一文件),
+        # 但每个切片都用 download_client —— 配置了账号时固定走账号。
+        # 池里的 bot 读不到用户账号发的消息, 用它下载会拿到空描述符。
         pool_size = len(self.tdlib.bots) + (1 if self.tdlib.account else 0)
+        api = self.tdlib.account or self.tdlib.next_bot
         tasks = [
-            self.tdlib.next_bot.download_file(
+            api.download_file(
                 DownloadFileReq(
                     chat=self.private_file_channel,
                     message_id=message_id,
@@ -174,7 +178,9 @@ class MessageApi(MessageBroker):
         if end > 0 and is_big_file(self._size(begin, end)):
             return await self.download_file_parallel(message_id, begin, end)
 
-        return await self.tdlib.next_bot.download_file(
+        # 本地部署补丁: 同上, 优先用账号 (bot 读不到用户发的消息)
+        api = self.tdlib.account or self.tdlib.next_bot
+        return await api.download_file(
             DownloadFileReq(
                 chat=self.private_file_channel,
                 message_id=message_id,

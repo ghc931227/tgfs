@@ -148,18 +148,14 @@ class TelethonAPI(ITDLibClient):
                 pass
 
             still_missing: List[int] = []
-            for mid in message_id_to_fetch:
-                if meta_store is None:
-                    still_missing.append(mid)
-                    continue
-                if cached := meta_store.get(req.chat, mid):
-                    cache[mid] = cached
-                elif meta_store.is_missing(req.chat, mid):
-                    # 本地部署补丁: 磁盘上已记录该消息不存在, 直接缓存 None,
-                    # 重启后不再为它重复请求 Telegram。
-                    cache[mid] = None
-                else:
-                    still_missing.append(mid)
+            if meta_store:
+                for mid in message_id_to_fetch:
+                    if cached := meta_store.get(req.chat, mid):
+                        cache[mid] = cached
+                    else:
+                        still_missing.append(mid)
+            else:
+                still_missing = list(message_id_to_fetch)
 
             if still_missing:
                 fetched_messages = await self.__get_messages(
@@ -179,8 +175,6 @@ class TelethonAPI(ITDLibClient):
                 for mid in still_missing:
                     if mid not in fetched_ids:
                         cache[mid] = None
-                        if meta_store:
-                            meta_store.put_missing(req.chat, mid)
 
         return GetMessagesResp(cache.gets(req.message_ids))
 
@@ -376,6 +370,7 @@ class TelethonAPI(ITDLibClient):
         aligned_begin = (req.begin // piece_size) * piece_size
         first_chunk_idx = aligned_begin // piece_size
         first_chunk_offset = req.begin - aligned_begin
+
 
         async def download_piece(piece_index: int) -> list:
             """Download one contiguous piece of the range, verify length."""

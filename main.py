@@ -136,9 +136,6 @@ async def warm_message_cache(clients: Clients, config: Config) -> None:
                 for mid in fr_ids:
                     if id_cache.has(mid):
                         continue
-                    if meta_store.is_missing(chat_id, mid):
-                        id_cache[mid] = None
-                        continue
                     stored = meta_store.get(chat_id, mid)
                     if stored is not None:
                         id_cache[mid] = stored

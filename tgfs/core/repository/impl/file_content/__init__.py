@@ -196,8 +196,9 @@ class TGMsgFileContentRepository(IFileContentRepository):
     ) -> FileContent:
         logger.info(f"Retrieving file content for {name}@{fv.id} from {begin} to {end}")
 
-        tasks = []
-        for message_id, begin, end in self._get_file_part_to_download(fv, begin, end):
-            tasks.append(self._message_api.download_file(message_id, begin, end - 1))
+        tasks = [
+            self._message_api.download_file(message_id, b, e - 1)
+            for message_id, b, e in self._get_file_part_to_download(fv, begin, end)
+        ]
 
         return ChainedAsyncIterator((x.chunks for x in await asyncio.gather(*tasks)))
