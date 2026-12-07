@@ -114,5 +114,15 @@ class TGMsgFDRepository(IFDRepository):
             )
             fd.add_version(fv)
         else:
-            fd = TGFSFileDesc.from_dict(json.loads(text), name=fr.name)
+            try:
+                fd = TGFSFileDesc.from_dict(json.loads(text), name=fr.name)
+            except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+                # FD 描述消息内容损坏 (截断/篡改/非 JSON), 不要让整条读取路径崩溃,
+                # 降级为空描述符并记录明确日志
+                logger.exception(
+                    "Corrupted file descriptor (message_id: %s) for %s",
+                    fr.message_id,
+                    fr.name,
+                )
+                return TGFSFileDesc.empty(fr.name)
         return await self._validate_fv(fd, include_all_versions)

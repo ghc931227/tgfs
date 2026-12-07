@@ -55,6 +55,24 @@ class TestOps:
         with pytest.raises(InvalidPath):
             ops._validate_path("invalid/path")
 
+    def test_validate_path_empty_string(self, ops):
+        with pytest.raises(InvalidPath):
+            ops._validate_path("")
+
+    def test_cd_parent_at_root_stays_at_root(self, ops, mock_root_directory):
+        # ".." at root must not escape the root directory (previously returned None)
+        assert ops.cd("/..") is mock_root_directory
+        assert ops.cd("/../..") is mock_root_directory
+
+    def test_cd_parent_at_root_then_descend(self, ops, mock_root_directory, mocker):
+        mock_subdir = mocker.Mock(spec=TGFSDirectory)
+        mock_root_directory.find_dir.return_value = mock_subdir
+
+        result = ops.cd("/../subdir")
+
+        mock_root_directory.find_dir.assert_called_once_with("subdir")
+        assert result is mock_subdir
+
     def test_cd_root(self, ops, mock_root_directory):
         result = ops.cd("/")
         assert result == mock_root_directory

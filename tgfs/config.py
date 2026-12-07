@@ -34,12 +34,77 @@ class ManagerConfig:
 
 
 @dataclass
+class ByteCacheConfig:
+    """磁盘字节缓存 (重复拖动进度条时复用已拉取的分段).
+
+    按消息分块存储在磁盘上, 索引持久化, 重启后仍可命中.
+    默认关闭; 开启后 dir 为缓存目录 (相对 DATA_DIR 或绝对路径)."""
+
+    enabled: bool = False
+    dir: str = "download-cache"
+    size_mb: int = 512
+
+    @classmethod
+    def from_dict(cls, data: Optional[dict]) -> Self:
+        if not data:
+            return cls()
+        return cls(
+            enabled=bool(data.get("enabled", False)),
+            dir=expand_path(data.get("dir", "download-cache")),
+            size_mb=max(1, int(data.get("size_mb", 512))),
+        )
+
+
+@dataclass
+class MessageCacheConfig:
+    """消息元数据持久缓存 (file_reference/位置信息), 减少重复
+    get_messages 往返, 缩短首次播放/拖动的响应时间."""
+
+    enabled: bool = False
+    dir: str = "message-cache"
+
+    @classmethod
+    def from_dict(cls, data: Optional[dict]) -> Self:
+        if not data:
+            return cls()
+        return cls(
+            enabled=bool(data.get("enabled", False)),
+            dir=expand_path(data.get("dir", "message-cache")),
+        )
+
+
+@dataclass
+class PrefetchConfig:
+    """下载并行分段预取. 默认值兼容原有的环境变量行为."""
+
+    parallel: int = 4
+    piece_chunks: int = 8
+
+    @classmethod
+    def from_dict(cls, data: Optional[dict]) -> Self:
+        if not data:
+            return cls()
+        return cls(
+            parallel=max(1, int(data.get("parallel", 4))),
+            piece_chunks=max(1, int(data.get("piece_chunks", 8))),
+        )
+
+
+@dataclass
 class DownloadConfig:
     chunk_size_kb: int
+    prefetch: PrefetchConfig = field(default_factory=PrefetchConfig)
+    byte_cache: ByteCacheConfig = field(default_factory=ByteCacheConfig)
+    message_cache: MessageCacheConfig = field(default_factory=MessageCacheConfig)
 
     @classmethod
     def from_dict(cls, data: dict) -> Self:
-        return cls(chunk_size_kb=data["chunk_size_kb"])
+        return cls(
+            chunk_size_kb=data["chunk_size_kb"],
+            prefetch=PrefetchConfig.from_dict(data.get("prefetch")),
+            byte_cache=ByteCacheConfig.from_dict(data.get("byte_cache")),
+            message_cache=MessageCacheConfig.from_dict(data.get("message_cache")),
+        )
 
 
 @dataclass

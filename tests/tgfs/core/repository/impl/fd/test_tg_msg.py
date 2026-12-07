@@ -212,6 +212,23 @@ class TestGetMethod:
         assert len(result.versions) == 0  # Empty file descriptor
 
     @pytest.mark.asyncio
+    async def test_get_corrupted_json_falls_back_to_empty(
+        self, repository, mock_message_api, sample_file_ref
+    ):
+        """Corrupted (non-JSON) descriptor message must not crash the read path"""
+        mock_message = Mock()
+        mock_message.text = "{not valid json!!"
+        mock_message.document = None
+
+        mock_message_api.get_messages.return_value = [mock_message]
+
+        result = await repository.get(sample_file_ref)
+
+        assert isinstance(result, TGFSFileDesc)
+        assert result.name == "test_file.txt"
+        assert len(result.versions) == 0
+
+    @pytest.mark.asyncio
     async def test_get_with_include_all_versions(
         self, repository, mock_message_api, sample_file_ref
     ):

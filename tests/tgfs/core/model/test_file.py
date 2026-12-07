@@ -201,6 +201,13 @@ class TestTGFSFileVersion:
         assert version.id == "test-id"
         assert version.message_ids == []
 
+    def test_from_dict_missing_message_fields(self):
+        # Neither messageIds nor messageId present -> empty version, no crash
+        version = TGFSFileVersion.from_dict({"id": "test-id"})
+
+        assert version.id == "test-id"
+        assert version.message_ids == []
+
     def test_set_invalid(self):
         # Test making a version invalid
         version = TGFSFileVersion(
@@ -333,6 +340,29 @@ class TestTGFSFileDesc:
         assert file_desc.name == "test.txt"
         assert file_desc.versions == {}
         assert file_desc.latest_version_id == INVALID_VERSION_ID
+
+    def test_from_dict_missing_versions_key(self):
+        # Missing "versions" key should not raise KeyError
+        file_desc = TGFSFileDesc.from_dict({}, "test.txt")
+
+        assert file_desc.name == "test.txt"
+        assert file_desc.versions == {}
+        assert file_desc.latest_version_id == INVALID_VERSION_ID
+
+    def test_from_dict_skips_invalid_version_entries(self):
+        # Invalid version entries are skipped instead of failing the whole parse
+        file_desc = TGFSFileDesc.from_dict(
+            {
+                "versions": [
+                    {"updatedAt": 1672531200000, "messageIds": [123]},  # missing id
+                    {"id": "v2", "updatedAt": 1672617600000, "messageIds": [456]},
+                ]
+            },
+            "test.txt",
+        )
+
+        assert list(file_desc.versions.keys()) == ["v2"]
+        assert file_desc.latest_version_id == "v2"
 
     def test_to_json(self):
         # Test JSON serialization

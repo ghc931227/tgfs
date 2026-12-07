@@ -11,6 +11,16 @@ tgfs:
   users:
   download:
     chunk_size_kb: 1024
+    prefetch:
+      parallel: 4          # 并行预取分段数 (原 TGFS_DOWNLOAD_PARALLEL 环境变量)
+      piece_chunks: 8      # 每段块数 (原 TGFS_DOWNLOAD_PIECE_CHUNKS 环境变量)
+    byte_cache:
+      enabled: false       # 磁盘字节缓存, 重复拖动进度条时复用已下载分段
+      dir: download-cache  # 缓存目录 (相对 TGFS_DATA_DIR 或绝对路径)
+      size_mb: 512         # LRU 容量上限
+    message_cache:
+      enabled: false       # 消息位置信息(file_reference)持久缓存, 减少 get_messages 往返
+      dir: message-cache
   jwt:
     secret: hidden
     algorithm: HS256

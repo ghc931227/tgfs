@@ -104,7 +104,12 @@ class TDLibApi:
     account: Optional[ITDLibClient] = None
 
     def __post_init__(self):
-        self.__bots_cycle = cycle(self.bots)
+        # account 也参与下载轮换: 配置了账号时把它和 bot 一起放进池,
+        # 否则大文件并行下载 (download_file_parallel) 只会用 bot.
+        pool = list(self.bots)
+        if self.account is not None:
+            pool.append(self.account)
+        self.__clients_cycle = cycle(pool)
 
     @property
     def bot(self) -> ITDLibClient:
@@ -112,4 +117,4 @@ class TDLibApi:
 
     @property
     def next_bot(self) -> ITDLibClient:
-        return next(self.__bots_cycle)
+        return next(self.__clients_cycle)

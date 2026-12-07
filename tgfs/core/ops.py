@@ -23,7 +23,7 @@ class Ops:
 
     @staticmethod
     def _validate_path(path: str) -> None:
-        if path[-1] == "/" or path[0] != "/":
+        if not path or path[-1] == "/" or path[0] != "/":
             raise InvalidPath(path)
 
     def cd(self, path: str) -> TGFSDirectory:
@@ -31,7 +31,9 @@ class Ops:
 
         for part in path.split("/"):
             if part == "..":
-                current_dir = current_dir.parent
+                # 根目录再向上时不越过根节点, 停留在原地
+                if current_dir.parent is not None:
+                    current_dir = current_dir.parent
             elif part == "." or not part:
                 continue
             else:

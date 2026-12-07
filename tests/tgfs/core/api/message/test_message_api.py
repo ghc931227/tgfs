@@ -316,23 +316,42 @@ class TestMessageApi:
         # Setup - mock is_big_file to return True
         mocker.patch("tgfs.core.api.message.is_big_file", return_value=True)
 
-        # Mock download responses - these need to be returned by the AsyncMock
-        mock_response1 = Mock(spec=DownloadFileResp, chunks=AsyncMock(), size=50)
-        mock_response2 = Mock(spec=DownloadFileResp, chunks=AsyncMock(), size=50)
+        # account + 2 bots 都在并行池里, 池大小为 3
+        mock_response1 = Mock(spec=DownloadFileResp, chunks=AsyncMock(), size=34)
+        mock_response2 = Mock(spec=DownloadFileResp, chunks=AsyncMock(), size=33)
+        mock_response3 = Mock(spec=DownloadFileResp, chunks=AsyncMock(), size=33)
 
-        # Create a side_effect function that returns the responses in order
-        responses = [mock_response1, mock_response2]
+        responses = [mock_response1, mock_response2, mock_response3]
         mock_tdlib.next_bot.download_file.side_effect = responses
 
         # Execute
         result = await message_api.download_file(12345, 0, 99)
 
         # Assert
-        assert mock_tdlib.next_bot.download_file.call_count == 2
+        assert mock_tdlib.next_bot.download_file.call_count == 3
         assert isinstance(result, DownloadFileResp)
         assert (
             result.size == -98
         )  # Note: This reflects the _size method behavior (0 - 99 + 1 = -98)
+
+    @pytest.mark.asyncio
+    async def test_download_file_parallel_no_account(
+        self, message_api, mock_tdlib, mocker
+    ):
+        # 没有配置 account 时, 池大小 = bot 数量
+        mocker.patch("tgfs.core.api.message.is_big_file", return_value=True)
+        mock_tdlib.account = None
+
+        responses = [
+            Mock(spec=DownloadFileResp, chunks=AsyncMock(), size=50)
+            for _ in range(2)
+        ]
+        mock_tdlib.next_bot.download_file.side_effect = responses
+
+        result = await message_api.download_file(12345, 0, 99)
+
+        assert mock_tdlib.next_bot.download_file.call_count == 2
+        assert isinstance(result, DownloadFileResp)
 
     @pytest.mark.asyncio
     async def test_download_file_end_zero_or_negative(self, message_api, mock_tdlib):

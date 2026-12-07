@@ -4,6 +4,7 @@ from contextvars import ContextVar
 from http import HTTPStatus
 from typing import Any, Callable
 
+import jwt
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -12,18 +13,24 @@ from tgfs.auth import auth_basic, auth_bearer
 from tgfs.auth import login as login_bearer
 from tgfs.config import Config
 from tgfs.core.client import Clients
+from tgfs.errors import LoginFailed
 
 from .manager import create_manager_app
 from .webdav import METHODS, create_webdav_app
 
 READONLY_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PROPFIND"})
 
+# 仅这些异常被视为认证失败 (401), 其余异常不应伪装成认证错误
+AUTH_EXCEPTIONS = (LoginFailed, jwt.InvalidTokenError, ValueError)
+
 
 def cors(app: FastAPI):
     app.add_middleware(
         CORSMiddleware,
+        # allow_credentials 与通配 origin 组合会隐式允许任意来源携带凭证,
+        # 本服务不依赖 cookie, 无需 credentials
         allow_origins=["*"],
-        allow_credentials=True,
+        allow_credentials=False,
         allow_methods=list(METHODS),
         allow_headers=["*"],
     )
@@ -75,14 +82,14 @@ def create_app(clients: Clients, config: Config) -> FastAPI:
 
             else:
                 return UNAUTHORIZED("Unsupported authentication method")
-
-            if request.method not in READONLY_METHODS and user.readonly:
-                # reject readonly users for non-readonly methods
-                return FORBIDDEN("You do not have permission to perform this action")
-            return await call_next(request)
-
-        except Exception as e:
+        except AUTH_EXCEPTIONS as e:
+            # 仅认证相关异常返回 401, 其余异常不在此处吞掉
             return UNAUTHORIZED(str(e))
+
+        if request.method not in READONLY_METHODS and user.readonly:
+            # reject readonly users for non-readonly methods
+            return FORBIDDEN("You do not have permission to perform this action")
+        return await call_next(request)
 
     class LoginRequest(BaseModel):
         username: str
@@ -92,7 +99,7 @@ def create_app(clients: Clients, config: Config) -> FastAPI:
     async def login(request: Request, body: LoginRequest):
         try:
             return {"token": login_bearer(body.username, body.password)}
-        except Exception as e:
+        except AUTH_EXCEPTIONS as e:
             return UNAUTHORIZED(str(e))
 
     manager_app = cors(create_manager_app(clients, config))

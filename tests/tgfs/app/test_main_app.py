@@ -1,8 +1,10 @@
 import pytest
 from fastapi.testclient import TestClient
 from tgfs.app import create_app, cors, READONLY_METHODS
+from tgfs.auth.user import AdminUser
 from tgfs.config import Config
 from tgfs.core.client import Client
+from tgfs.errors import LoginFailed
 
 
 class TestCreateApp:
@@ -165,7 +167,7 @@ class TestCreateApp:
         mock_login = mocker.patch("tgfs.app.login_bearer")
         mock_manager.return_value = mocker.Mock()
         mock_webdav.return_value = mocker.Mock()
-        mock_login.side_effect = Exception("Invalid credentials")
+        mock_login.side_effect = LoginFailed("Invalid credentials")
 
         app = create_app(mock_client, mock_config)
         client = TestClient(app)
@@ -175,3 +177,43 @@ class TestCreateApp:
         )
         assert response.status_code == 401
         assert "Invalid credentials" in response.text
+
+    def test_login_endpoint_unexpected_exception_not_masked_as_401(
+        self, mock_client, mock_config, mocker
+    ):
+        # 非认证类内部异常不应被伪装成 401, 而是正常抛出 (500)
+        mock_manager = mocker.patch("tgfs.app.create_manager_app")
+        mock_webdav = mocker.patch("tgfs.app.create_webdav_app")
+        mock_login = mocker.patch("tgfs.app.login_bearer")
+        mock_manager.return_value = mocker.Mock()
+        mock_webdav.return_value = mocker.Mock()
+        mock_login.side_effect = RuntimeError("database unavailable")
+
+        app = create_app(mock_client, mock_config)
+        client = TestClient(app)
+
+        with pytest.raises(RuntimeError, match="database unavailable"):
+            client.post(
+                "/login", json={"username": "testuser", "password": "testpass"}
+            )
+
+    def test_auth_middleware_unexpected_exception_not_masked_as_401(
+        self, mock_client, mock_config, mocker
+    ):
+        # 请求处理中的内部异常不应被认证中间件吞掉变成 401
+        mock_manager = mocker.patch("tgfs.app.create_manager_app")
+        mock_webdav = mocker.patch("tgfs.app.create_webdav_app")
+        mock_manager.return_value = mocker.Mock()
+        mock_webdav.return_value = mocker.Mock()
+
+        app = create_app(mock_client, mock_config)
+
+        @app.get("/boom")
+        async def boom():
+            raise RuntimeError("internal error")
+
+        client = TestClient(app)
+        mocker.patch("tgfs.app.auth_bearer", return_value=AdminUser("testuser"))
+
+        with pytest.raises(RuntimeError, match="internal error"):
+            client.get("/boom", headers={"Authorization": "Bearer dummy-token"})
