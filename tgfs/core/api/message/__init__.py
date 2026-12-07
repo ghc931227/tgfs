@@ -144,6 +144,9 @@ class MessageApi(MessageBroker):
         return begin - end + 1
 
     async def download_file_parallel(self, message_id: int, begin: int, end: int):
+        # account + bots 都在 next_bot 轮换池里; 用池的大小决定切片数,
+        # 让所有客户端都参与大文件并行下载
+        pool_size = len(self.tdlib.bots) + (1 if self.tdlib.account else 0)
         tasks = [
             self.tdlib.next_bot.download_file(
                 DownloadFileReq(
@@ -154,7 +157,7 @@ class MessageApi(MessageBroker):
                     end=e,
                 )
             )
-            for b, e in self.split_download_tasks(begin, end, len(self.tdlib.bots))
+            for b, e in self.split_download_tasks(begin, end, pool_size)
         ]
 
         res = [t.chunks for t in await asyncio.gather(*tasks)]
@@ -165,21 +168,9 @@ class MessageApi(MessageBroker):
     async def download_file(
         self, message_id: int, begin: int, end: int
     ) -> DownloadFileResp:
-        if (
-            (account_config := get_config().telegram.account)
-            and account_config.used_to_download
-            and (account := self.tdlib.account)
-        ):
-            return await account.download_file(
-                DownloadFileReq(
-                    chat=self.private_file_channel,
-                    message_id=message_id,
-                    chunk_size=get_config().tgfs.download.chunk_size_kb,
-                    begin=begin,
-                    end=end,
-                )
-            )
-
+        # 大文件统一走并行下载: 配置了 account 时, account 已和 bot 一起
+        # 放入 TDLibApi 的下载轮换池, 这里直接复用同一个并行实现,
+        # 不再因为走 account 而退回单连接串行。
         if end > 0 and is_big_file(self._size(begin, end)):
             return await self.download_file_parallel(message_id, begin, end)
 

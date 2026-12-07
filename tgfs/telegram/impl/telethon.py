@@ -137,12 +137,34 @@ class TelethonAPI(ITDLibClient):
     async def get_messages(self, req: GetMessagesReq) -> GetMessagesResp:
         cache = channel_cache(req.chat).id
         if message_id_to_fetch := cache.find_nonexistent(req.message_ids):
-            fetched_messages = await self.__get_messages(
-                entity=PeerChannel(channel_id=req.chat), ids=message_id_to_fetch
-            )
+            # 消息元数据持久缓存 (可选, tgfs.download.message_cache.enabled):
+            # 先从磁盘恢复已缓存的位置信息, 减少对 Telegram 的重复请求。
+            meta_store = None
+            try:
+                from tgfs.utils.message_meta_store import get_message_meta_store
 
-            for message in exclude_none(self._transform_messages(fetched_messages)):
-                cache[message.message_id] = message
+                meta_store = get_message_meta_store()
+            except Exception:
+                pass
+
+            still_missing: List[int] = []
+            if meta_store:
+                for mid in message_id_to_fetch:
+                    if cached := meta_store.get(req.chat, mid):
+                        cache[mid] = cached
+                    else:
+                        still_missing.append(mid)
+            else:
+                still_missing = list(message_id_to_fetch)
+
+            if still_missing:
+                fetched_messages = await self.__get_messages(
+                    entity=PeerChannel(channel_id=req.chat), ids=still_missing
+                )
+                for message in exclude_none(self._transform_messages(fetched_messages)):
+                    cache[message.message_id] = message
+                    if meta_store:
+                        meta_store.put(req.chat, message)
 
         return GetMessagesResp(cache.gets(req.message_ids))
 
@@ -307,12 +329,25 @@ class TelethonAPI(ITDLibClient):
         # 把整个 [begin, end] 范围切成 piece_size 大小的分段,
         # 最多 parallel 个分段同时从 Telegram 拉取, 按序流式输出。
         # 播放器顺序读流时相当于流水线预读, 显著降低卡顿。
-        # 可用环境变量调: TGFS_DOWNLOAD_PARALLEL (并发数, 默认4),
-        #                 TGFS_DOWNLOAD_PIECE_CHUNKS (每段块数, 默认8, 8MB/段)
-        parallel = max(1, int(os.environ.get("TGFS_DOWNLOAD_PARALLEL", "4")))
-        piece_chunks = max(1, int(os.environ.get("TGFS_DOWNLOAD_PIECE_CHUNKS", "8")))
+        # 配置: tgfs.download.prefetch.{parallel,piece_chunks} (默认 4 和 8)
+        from tgfs.config import get_config
+        from tgfs.utils.byte_cache import get_byte_cache
+
+        prefetch = get_config().tgfs.download.prefetch
+        parallel = prefetch.parallel
+        piece_chunks = prefetch.piece_chunks
         piece_size = chunk_size * piece_chunks
         total_pieces = math.ceil(bytes_to_read / piece_size)
+
+        # ---- 磁盘字节缓存 (可选, tgfs.download.byte_cache.enabled) ----
+        # 按消息对齐到 piece 分块缓存; 命中时跳过 Telegram 拉取,
+        # 重复拖动进度条时复用已下载片段。chunk_idx 以文件绝对 offset 对齐。
+        # 任意 begin 都会先对齐到 piece 边界再缓存, 避免非对齐区间错位覆盖,
+        # 提高缓存命中率。
+        byte_cache = get_byte_cache()
+        aligned_begin = (req.begin // piece_size) * piece_size
+        first_chunk_idx = aligned_begin // piece_size
+        first_chunk_offset = req.begin - aligned_begin
 
         async def download_piece(piece_index: int) -> list:
             """Download one contiguous piece of the range, verify length."""
@@ -320,6 +355,17 @@ class TelethonAPI(ITDLibClient):
             remaining = bytes_to_read - piece_index * piece_size
             n_chunks = min(piece_chunks, math.ceil(remaining / chunk_size))
             expected = min(piece_size, remaining)
+
+            if byte_cache:
+                chunk_idx = first_chunk_idx + piece_index
+                cached = await byte_cache.get_chunk(req.chat, req.message_id, chunk_idx)
+                if cached is not None:
+                    # 首块只需裁掉 piece 内的偏移, 其余块完整使用
+                    offset = first_chunk_offset if piece_index == 0 else 0
+                    slice_ = cached[offset:offset + expected]
+                    if len(slice_) == expected:
+                        return [slice_]
+
             buf = []
             got = 0
             async for chunk in self._client.iter_download(
@@ -336,6 +382,18 @@ class TelethonAPI(ITDLibClient):
                 raise TechnicalError(
                     f"Short read on piece {piece_index}: got {got}/{expected} bytes"
                 )
+
+            if byte_cache:
+                chunk_idx = first_chunk_idx + piece_index
+                merged = b"".join(buf)
+                # 首块: 只有该 piece 的尾部 (从 offset 到 piece 末尾) 有完整数据;
+                # 补齐头部为 0 会浪费磁盘, 也毫无意义, 只缓存尾部即可
+                # 后续块完整缓存
+                if piece_index == 0:
+                    payload = merged[first_chunk_offset:]
+                else:
+                    payload = merged
+                await byte_cache.put_chunk(req.chat, req.message_id, chunk_idx, payload)
             return buf
 
         async def chunks():
