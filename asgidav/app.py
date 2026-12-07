@@ -46,7 +46,7 @@ async def prime_propfind_cache(member: Member, depth: int, props, base_path: str
     member.path 即请求路径 (含客户端名前缀), 与 handle_propfind 的键一致。
     """
     key_path = "/" + member.path.strip("/") if member.path.strip("/") else "/"
-    key = f"{key_path}|{depth}|{sorted(str(p) for p in (props or []))}"
+    key = f"{key_path}|{depth}"
     if key in _propfind_cache:
         return
     try:
@@ -207,7 +207,12 @@ def create_app(
         cache_key = None
         if propfind_cacheable is not None and propfind_cacheable(path):
             key_path = "/" + path.strip("/") if path.strip("/") else "/"
-            cache_key = f"{key_path}|{r.depth}|{sorted(str(p) for p in (r.props or []))}"
+            # 本地部署补丁: 缓存键只按 (路径, 深度), 不再区分客户端请求的属性集。
+            # 不同客户端 (rclone / openlist / Windows 资源管理器) 请求的属性集各不
+            # 相同, 按属性集分键会让预渲染的缓存几乎全部落空, 上万文件的目录
+            # 每次都要重新渲染 (十几秒)。统一返回全属性响应, 多余属性客户端会
+            # 自行忽略, 实测各客户端均正常。
+            cache_key = f"{key_path}|{r.depth}"
             if (cached := _propfind_cache.get(cache_key)) is not None:
                 return Response(
                     cached,
@@ -217,7 +222,9 @@ def create_app(
                     | {"Content-Type": "application/xml; charset=utf-8"},
                 )
         if member := await get_member(path):
-            resp = await propfind((member,), r.depth, r.props, base_path)
+            resp = await propfind(
+                (member,), r.depth, PropfindRequest.props, base_path
+            )
             if cache_key is not None:
                 _propfind_cache[cache_key] = resp
             return Response(
