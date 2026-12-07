@@ -75,6 +75,38 @@ async def run_server(app, host: str, port: int, name: str):
     await server.serve()
 
 
+async def warm_message_cache(clients: Clients, config: Config) -> None:
+    """本地部署补丁: 启动后在后台把频道消息历史预热进消息缓存。
+
+    消息缓存 (TGFS_MESSAGE_CACHE_SIZE) 足够大时, 重启后所有目录列表的
+    desc/mime 查询全部命中缓存, 首次列表也能秒开, 不用等逐目录冷预取。
+    分块拉取(200/批) + 小间隔, 避免触发 Telegram 限流。
+    """
+    logger = logging.getLogger(__name__)
+    for channel_id in config.telegram.private_file_channel:
+        metadata_cfg = config.tgfs.metadata[channel_id]
+        client = clients[metadata_cfg.name]
+        try:
+            min_id = 0
+            total = 0
+            while True:
+                msgs = await client.message_api.get_history(min_id, 200)
+                if not msgs:
+                    break
+                total += len(msgs)
+                min_id = max(m.message_id for m in msgs)
+                if len(msgs) < 200:
+                    break
+                await asyncio.sleep(0.2)
+            logger.info(
+                "Message cache warm-up done for %s: %s messages",
+                metadata_cfg.name,
+                total,
+            )
+        except Exception:
+            logger.exception("Message cache warm-up failed for %s", metadata_cfg.name)
+
+
 async def main():
     config = get_config()
 
@@ -82,6 +114,7 @@ async def main():
 
     app = create_app(clients, config)
     asyncio.create_task(run_scanner(clients, config))
+    asyncio.create_task(warm_message_cache(clients, config))
     await run_server(app, config.tgfs.server.host, config.tgfs.server.port, "TGFS")
 
 

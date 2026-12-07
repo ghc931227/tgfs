@@ -31,9 +31,12 @@ class MessageBroker:
         self.private_file_channel = private_file_channel
 
     async def get_messages(self, ids: list[int]) -> list[Optional[MessageResp]]:
-        if cached_messages := channel_cache(self.private_file_channel).id.gets(ids):
-            if all(msg is not None for msg in cached_messages):
-                return cached_messages
+        cache = channel_cache(self.private_file_channel).id
+        # 本地部署补丁: 只要所有 id 都有缓存条目(含已删除消息的 None)就直接返回。
+        # 原判断 (all not None) 会让"频道里已删除的消息"永远缓存 miss,
+        # 导致含这种文件的目录每次 PROPFIND 都重新发起大量 API 请求。
+        if all(cache.has(i) for i in ids):
+            return cache.gets(ids)
 
         loop = asyncio.get_running_loop()
         future = loop.create_future()

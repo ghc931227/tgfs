@@ -9,6 +9,16 @@ from tgfs.core import Clients
 from .botchat import create_botchat_folders
 from .folder import Folder, RootFolder
 
+# botchat 虚拟目录在进程生命周期内静态 (配置启动时读取), 只构建一次
+_botchat_folders_cache = None
+
+
+def _botchat_folders(clients: Clients):
+    global _botchat_folders_cache
+    if _botchat_folders_cache is None:
+        _botchat_folders_cache = create_botchat_folders(clients)
+    return _botchat_folders_cache
+
 
 async def _get_member(path: str, clients: Clients) -> Optional[Member]:
     if path == "" or path == "/":
@@ -19,11 +29,11 @@ async def _get_member(path: str, clients: Clients) -> Optional[Member]:
         for client_name, folder in folders.items():
             gfc[client_name].set("/", folder)
         # 虚拟目录 (TGFS_BOTCHAT): 挂在根目录下, 与各频道目录并列
-        folders.update(create_botchat_folders(clients))
+        folders.update(_botchat_folders(clients))
         return RootFolder(folders)
 
     # 虚拟目录路由: 第一段路径命中虚拟目录名时, 走虚拟目录解析 (只读, 不走元数据)
-    botchat_folders = create_botchat_folders(clients)
+    botchat_folders = _botchat_folders(clients)
     first_segment = path.strip("/").split("/", 1)[0]
     if first_segment in botchat_folders:
         folder = botchat_folders[first_segment]
@@ -58,9 +68,18 @@ def create_webdav_app(clients: Clients, base_path: str = ""):
         cache.set("/", Folder("/", client))
         gfc[name] = cache
 
+    # 本地部署补丁: PROPFIND 渲染缓存只作用于元数据目录;
+    # botchat 虚拟目录内容动态 (新消息/视图编辑), 排除在缓存外
+    botchat_names = set(_botchat_folders(clients).keys())
+
+    def propfind_cacheable(path: str) -> bool:
+        first = path.strip("/").split("/", 1)[0]
+        return first not in botchat_names
+
     return create_app(
         get_member=lambda path: _get_member(path, clients),
         base_path=base_path,
+        propfind_cacheable=propfind_cacheable,
     )
 
 

@@ -141,8 +141,16 @@ class TelethonAPI(ITDLibClient):
                 entity=PeerChannel(channel_id=req.chat), ids=message_id_to_fetch
             )
 
-            for message in exclude_none(self._transform_messages(fetched_messages)):
+            transformed = list(exclude_none(self._transform_messages(fetched_messages)))
+            fetched_ids = {m.message_id for m in transformed}
+            for message in transformed:
                 cache[message.message_id] = message
+            # 本地部署补丁: 频道中已被删除/不存在的消息也缓存为 None。
+            # 否则这些 id 永远是缓存 miss, 每次列表都重新发起 API 请求,
+            # 大目录里只要有一个这种文件就会拖垮整个 PROPFIND。
+            for mid in message_id_to_fetch:
+                if mid not in fetched_ids:
+                    cache[mid] = None
 
         return GetMessagesResp(cache.gets(req.message_ids))
 

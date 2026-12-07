@@ -16,6 +16,42 @@ from .resource import Resource
 
 logger = logging.getLogger(__name__)
 
+# 本地部署补丁: PROPFIND 渲染结果缓存。
+# 大目录 (如上万个文件的月份目录) 每次请求都重新渲染 XML, 要几十秒甚至超时。
+# 缓存按 (路径, 深度, 属性集) 键控, 目录内容变更时由 tgfs 的 FSCache.reset
+# 通过 invalidate_propfind_cache() 失效。botchat 等虚拟目录由调用方过滤排除。
+_propfind_cache: dict[str, str] = {}
+
+
+def _propfind_related(entry_path: str, reset_path: str) -> bool:
+    """判断缓存条目路径是否与被变更的路径相关 (条目路径含客户端名前缀)。"""
+    if entry_path == reset_path or entry_path.endswith(reset_path):
+        return True
+    # reset_path 是 entry_path 的某一段路径 (条目为 reset_path 的后代目录/文件)
+    idx = entry_path.find(reset_path)
+    return (
+        idx > 0
+        and entry_path[idx - 1] == "/"
+        and (
+            len(entry_path) == idx + len(reset_path)
+            or entry_path[idx + len(reset_path)] == "/"
+        )
+    )
+
+
+def invalidate_propfind_cache(path: str = "") -> None:
+    """目录内容变更时失效相关缓存。path 为相对路径 (不含客户端名前缀),
+    采用后缀匹配以命中各客户端前缀下的同路径条目; path 为根时全部清空。"""
+    if not _propfind_cache:
+        return
+    p = "/" + path.strip("/") if path.strip("/") else "/"
+    if p == "/":
+        _propfind_cache.clear()
+        return
+    doomed = [k for k in _propfind_cache if _propfind_related(k.split("|", 1)[0], p)]
+    for k in doomed:
+        _propfind_cache.pop(k, None)
+
 
 def split_path(path: str) -> tuple[str, str]:
     path = path.strip("/")
@@ -86,6 +122,7 @@ def parse_range_header(range_header: str, content_length: int) -> tuple[int, int
 def create_app(
     get_member: Callable[[str], Awaitable[Optional[Member]]],
     base_path: str = "",
+    propfind_cacheable: Optional[Callable[[str], bool]] = None,
 ) -> FastAPI:
     async def root() -> Folder:
         res = await get_member("/")
@@ -134,8 +171,21 @@ def create_app(
     @app.api_route("/{path:path}", methods=["PROPFIND"])
     async def handle_propfind(request: Request, path: str):
         r = await PropfindRequest.from_request(request)
+        cache_key = None
+        if propfind_cacheable is not None and propfind_cacheable(path):
+            cache_key = f"{path}|{r.depth}|{sorted(str(p) for p in (r.props or []))}"
+            if (cached := _propfind_cache.get(cache_key)) is not None:
+                return Response(
+                    cached,
+                    status_code=HTTPStatus.MULTI_STATUS,
+                    media_type="application/xml; charset=utf-8",
+                    headers=common_headers
+                    | {"Content-Type": "application/xml; charset=utf-8"},
+                )
         if member := await get_member(path):
             resp = await propfind((member,), r.depth, r.props, base_path)
+            if cache_key is not None:
+                _propfind_cache[cache_key] = resp
             return Response(
                 resp,
                 status_code=HTTPStatus.MULTI_STATUS,

@@ -1,3 +1,5 @@
+import os
+
 from collections import defaultdict
 from dataclasses import dataclass
 from typing import DefaultDict, Generic, Iterable, List, Optional, Tuple, TypeVar
@@ -9,13 +11,24 @@ from tgfs.reqres import MessageResp
 K = TypeVar("K")
 V = TypeVar("V")
 
+# 本地部署补丁: 默认 1024 对几万条消息的频道太小, 大目录的几千个文件会互相冲掉缓存。
+# 可用环境变量 TGFS_MESSAGE_CACHE_SIZE 调整。
+_MESSAGE_CACHE_SIZE = max(1024, int(os.environ.get("TGFS_MESSAGE_CACHE_SIZE", "65536")))
+
 
 class MessageCache(Generic[K, V]):
     def __init__(self):
-        self._lru = LRU(1024)  # type: LRU[K, V]
+        self._lru = LRU(_MESSAGE_CACHE_SIZE)  # type: LRU[K, V]
 
     def get(self, key: K) -> Optional[V]:
         return self._lru.get(key)
+
+    def has(self, key: K) -> bool:
+        """本地部署补丁: 区分「缓存了 None(消息确实不存在)」与「从未查过」。
+
+        被删除的消息缓存 None 后, has() 为 True, 不再重复发 API 请求。
+        """
+        return key in self._lru
 
     def __setitem__(self, key: K, value: V) -> None:
         self._lru[key] = value
@@ -30,7 +43,7 @@ class MessageCache(Generic[K, V]):
         return [self.get(key) for key in keys]
 
     def find_nonexistent(self, keys: Iterable[K]) -> List[K]:
-        return [key for key in keys if self.get(key) is None]
+        return [key for key in keys if key not in self._lru]
 
 
 @dataclass

@@ -1,3 +1,5 @@
+import json
+import logging
 from typing import Mapping, Tuple
 
 from asgidav.folder import Folder as _Folder
@@ -7,6 +9,11 @@ from tgfs.core import Client, Ops
 from tgfs.utils.time import FIRST_DAY_OF_EPOCH, ts
 
 from .resource import Resource
+
+logger = logging.getLogger(__name__)
+
+# 单次 GetMessagesRequest 的安全条数 (Telegram 上限 ~100, 留余量)
+_PREFETCH_CHUNK = 90
 
 
 class Folder(_Folder):
@@ -27,7 +34,50 @@ class Folder(_Folder):
     async def display_name(self) -> str:
         return self.__folder.name
 
+    async def _prefetch_file_messages(self) -> None:
+        """本地部署补丁: 列目录前批量预取子文件的消息。
+
+        没有预取时, PROPFIND 会为每个文件逐条 get_messages; 大目录 + 消息缓存
+        被冲掉时, 上千个单条请求汇聚成超大 GetMessagesRequest, Telegram 只返回
+        前 ~100 条, 其余反复重拉, 一次列表要几分钟还触发限流。
+        分块(90/批)预取 FD 描述消息后, 再解析出内层文件消息 ID 预取一轮,
+        之后每个文件的 desc/mime 全部命中消息缓存, 列表瞬时完成。
+        """
+        files = self.__folder.find_files()
+        if not files:
+            return
+        ids = [f.message_id for f in files]
+
+        async def _fetch(batch_ids):
+            for i in range(0, len(batch_ids), _PREFETCH_CHUNK):
+                await self.__client.message_api.get_messages(
+                    batch_ids[i : i + _PREFETCH_CHUNK]
+                )
+
+        try:
+            await _fetch(ids)
+
+            # 经典模式文件: FD 描述消息是 JSON, 解析出内层真实文件消息 ID 再预取
+            inner: list = []
+            for mid in ids:
+                msg = (await self.__client.message_api.get_messages([mid]))[0]
+                if not msg:
+                    continue
+                text = (getattr(msg, "text", "") or "").lstrip()
+                if text.startswith("{"):
+                    try:
+                        for v in json.loads(text).get("versions") or []:
+                            inner.extend((v.get("message_ids") or [])[:1])
+                    except Exception:
+                        pass
+            inner = list(dict.fromkeys(inner))
+            if inner:
+                await _fetch(inner)
+        except Exception:
+            logger.exception("Prefetch messages for %s failed", self.__relative_path)
+
     async def member_names(self):
+        await self._prefetch_file_messages()
         return self.__sub_folders.union(self.__sub_files)
 
     async def member(self, path: str):
