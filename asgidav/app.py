@@ -256,6 +256,11 @@ def create_app(
                 member.content_type(),
                 member.last_modified(),
             )
+            # 本地部署补丁: 文件在 Telegram 里的消息已被删除时, 描述符为空、
+            # size 为 -1。直接写进 Content-Length 会让 h11 抛 LocalProtocolError,
+            # 整个连接被断掉 (客户端表现为随机失败)。按 404 处理。
+            if content_length is None or content_length < 0:
+                return NOT_FOUND
             return Response(
                 status_code=HTTPStatus.OK,
                 headers=common_headers
@@ -280,6 +285,9 @@ def create_app(
                     member.last_modified(),
                     member.content_length(),
                 )
+                # 本地部署补丁: 见 HEAD 处的说明, 长度非法时返回 404
+                if content_length is None or content_length < 0:
+                    return NOT_FOUND
                 if "Range" in request.headers:
                     parsed_range = None
                     try:

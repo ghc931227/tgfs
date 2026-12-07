@@ -94,30 +94,60 @@ class TGMsgFileContentRepository(IFileContentRepository):
         return res
 
     async def update(self, message_id: int, buffer: bytes, name: str) -> int:
-        file_msg: FileMessageFromBuffer = FileMessageFromBuffer.new(
-            buffer=buffer,
-            name=name,
-        )
+        """就地替换已有消息的媒体 (置顶的 metadata.json 就是这么更新的)。
 
-        uploader = FileUploader(self._message_api.tdlib.next_bot, file_msg)
-        await uploader.upload()
+        本地部署补丁: 只有消息作者本人才能编辑它的媒体, 而 tdlib.next_bot
+        是在 bot 和用户账号之间轮询的 —— 轮到非作者时就永远报
+        "Message author required", 而上游是死循环重试同一个客户端,
+        会把 scanner 和所有 WebDAV 写操作一起卡死。
+        这里改为逐个尝试池里的每个客户端, 全部失败才抛错。
+        """
+        clients = list(self._message_api.tdlib.bots)
+        account = self._message_api.tdlib.account
+        if account is not None:
+            clients.append(account)
 
-        while True:
-            try:
-                message = await uploader.client.edit_message_media(
-                    EditMessageMediaReq(
-                        chat=self._message_api.private_file_channel,
-                        message_id=message_id,
-                        file=uploader.get_uploaded_file(),
+        last_ex: Exception | None = None
+        for round_ in range(3):
+            for api in clients:
+                file_msg: FileMessageFromBuffer = FileMessageFromBuffer.new(
+                    buffer=buffer,
+                    name=name,
+                )
+                uploader = FileUploader(api, file_msg)
+                try:
+                    await uploader.upload()
+                    message = await uploader.client.edit_message_media(
+                        EditMessageMediaReq(
+                            chat=self._message_api.private_file_channel,
+                            message_id=message_id,
+                            file=uploader.get_uploaded_file(),
+                        )
                     )
-                )
-                return message.message_id
-            except Exception as ex:
-                logger.error(
-                    f"Exception occurred when editing document of message {message_id}: {ex}. "
-                    f"Waiting {RETRY_INTERVAL} seconds before retrying."
-                )
-                await asyncio.sleep(RETRY_INTERVAL)
+                    return message.message_id
+                except Exception as ex:
+                    last_ex = ex
+                    try:
+                        who = (await api.get_me()).name
+                    except Exception:
+                        who = "unknown"
+                    logger.error(
+                        "Editing document of message %s failed with %s: %s",
+                        message_id,
+                        who,
+                        ex,
+                    )
+            logger.error(
+                "All clients failed to edit document of message %s, "
+                "waiting %s seconds before retrying.",
+                message_id,
+                RETRY_INTERVAL,
+            )
+            await asyncio.sleep(RETRY_INTERVAL)
+
+        raise TechnicalError(
+            f"Failed to update document of message {message_id}: {last_ex}"
+        )
 
     @staticmethod
     def _get_file_part_to_download(
