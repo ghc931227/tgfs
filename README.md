@@ -45,7 +45,21 @@
 - 移出虚拟目录（= 转存）仍被拒绝，保持只读直通语义
 - 注意：读取私聊必须配置 `account`（bot 读不了用户私聊）
 
-## 6. 其他
+## 6. 大目录列表性能（新增）
+- **消除 PROPFIND 的 O(n²) 查找**：上游每列一个文件都要 `stat_file()` 线性扫一遍所在目录，上万个文件的月份目录一次列表要一两分钟；现在 `Folder` 一次性建好「名字 → 文件引用」映射并直接传给 `Resource`，冷渲染从 ~160s 降到 ~10s
+- **PROPFIND 渲染结果缓存**：按 `(路径, 深度)` 缓存整段 XML，目录内容变更时自动失效；统一返回全属性响应，rclone / openlist / Windows 资源管理器等属性集各不相同的客户端都能命中
+- **启动预热 + 预渲染**：先把元数据树引用到的消息从磁盘 `message-cache` 灌进内存（不发 API 请求），再预渲染所有目录的列表响应；服务启动约 30 秒后全部目录秒开
+- **消息元数据持久化**：`tgfs.download.message_cache` 把消息位置信息落盘，重启后无需重新拉取整个频道历史（原本要 8 分钟并触发限流）
+- **修复 `MessageApi._size()` 减反**（`begin - end + 1` 恒为负），大文件并行下载此前从未生效
+
+## 7. 稳定性修复（第二批，均为上游 / fork 遗留 bug）
+- **下载随机返回 0 字节并断连**：下载轮换池里混入的 bot 读不到「用户账号发的消息」，`download_file` 重新取消息时拿到空描述符；异常发生在 `StreamingResponse` 迭代阶段，表现为 206 之后 0 字节、h11 报 `Too little data for declared Content-Length`。现在下载固定走用户账号
+- **元数据提交死循环**：置顶 `metadata.json` 只能由作者本人编辑，而 `next_bot` 在 bot 与账号间轮换，轮到非作者就报 `Message author required` 并用同一个客户端无限重试，把 scanner 和所有 WebDAV 写操作一起卡死；改为逐个尝试池中所有客户端
+- **字节缓存污染**：`metadata.json` 通过 `edit_message_media` 反复替换内容，消息 ID 不变；磁盘字节缓存没有版本号，会把旧内容的前 2MB 与新内容的后半段拼成损坏的 JSON（服务直接起不来）。现在替换内容时自动清掉该消息的字节缓存
+- **编辑消息后缓存不回填**：上游编辑前把缓存项置 `None` 却不回填，导致「PUT 之后立刻 GET」返回 404；现在编辑后立即回填，失败则删除该缓存项
+- **文件在 Telegram 里已被删除时 HEAD/GET 崩溃**：`size` 为 `-1` 被写进 `Content-Length`，h11 抛 `LocalProtocolError` 直接断连；改为返回 404
+
+## 8. 其他
 - 元数据备份脚本 `backup_metadata.py` + cron（每日 04:00 备份置顶元数据 JSON，保留 14 份）
 - `serve.sh` 启动/重启脚本（环境变量集中管理，可挂入 crontab `@reboot`）
 
