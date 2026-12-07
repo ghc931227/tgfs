@@ -48,7 +48,9 @@ class ScannerState:
             return
         if directory := os.path.dirname(path):
             os.makedirs(directory, exist_ok=True)
-        with open(path, "w") as f:
+        # 原子写入: 先写临时文件再 os.replace, 避免进程中断留下截断的状态文件
+        tmp_path = f"{path}.tmp"
+        with open(tmp_path, "w") as f:
             yaml.safe_dump(
                 {
                     "last_message_ids": self.last_message_ids,
@@ -59,6 +61,7 @@ class ScannerState:
                 },
                 f,
             )
+        os.replace(tmp_path, path)
 
 
 def _safe_filename(name: str) -> str:
@@ -204,18 +207,19 @@ async def scan_once(clients: Clients, config: Config, state: ScannerState) -> bo
         client.metadata_api.set_push_deferred(True)
         try:
             for message in messages:
-                batch_max_id = max(batch_max_id, message.message_id)
+                mid = message.message_id
 
                 # 幂等保护: 该消息已导入过则跳过 (重启/中断后重扫时防重复)
-                if message.message_id in state.imported_message_ids.get(
-                    state_key, set()
-                ):
+                if mid in state.imported_message_ids.get(state_key, set()):
+                    batch_max_id = max(batch_max_id, mid)
                     continue
 
                 if not _message_matches(message, scanner_config.include_mime_prefixes):
+                    batch_max_id = max(batch_max_id, mid)
                     continue
 
                 if not message.document:
+                    batch_max_id = max(batch_max_id, mid)
                     continue
 
                 # 日期归档: 文件落到 <target>/<YYYY>/<mm> (按消息日期)
@@ -231,18 +235,21 @@ async def scan_once(clients: Clients, config: Config, state: ScannerState) -> bo
                     ops,
                     dest_folder,
                     _name_from_message(message),
-                    message.message_id,
+                    mid,
                 )
                 remote = os.path.join(dest_folder, filename).replace("\\", "/")
                 logger.info(
                     "Importing Telegram message %s from channel %s as %s",
-                    message.message_id,
+                    mid,
                     channel_id,
                     remote,
                 )
+                # 注意: batch_max_id 只在该消息导入成功后推进。
+                # 若导入抛异常, finally 里的 _commit 不会越过失败的消息,
+                # 下一轮会从失败消息处重扫 (幂等保护避免重复导入)。
                 await ops.import_from_existing_file_message(
                     MessageRespWithDocument(
-                        message_id=message.message_id,
+                        message_id=mid,
                         document=message.document,
                         text=message.text,
                     ),
@@ -250,7 +257,8 @@ async def scan_once(clients: Clients, config: Config, state: ScannerState) -> bo
                 )
                 if client.name in gfc:
                     gfc[client.name].reset(dest_folder)
-                pending_ids.append(message.message_id)
+                batch_max_id = max(batch_max_id, mid)
+                pending_ids.append(mid)
                 if len(pending_ids) >= push_batch:
                     await _commit()
         finally:

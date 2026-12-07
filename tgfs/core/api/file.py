@@ -92,6 +92,11 @@ class FileApi:
                 yield b""
 
             return empty_file()
+        if not fd.versions:
+            # 惰性 FD 模式下引用直接指向文件内容消息;
+            # 描述符为空说明原消息已被删除或不可访问, 显式报错
+            # 而不是静默返回空内容 (touch 创建的空文件有版本条目, 不受影响)
+            raise FileOrDirectoryDoesNotExist(fr.name)
         fv = fd.get_latest_version()
 
         async def chunks():

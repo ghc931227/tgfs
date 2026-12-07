@@ -58,14 +58,15 @@ class TGFSDirectory:
             files=[],
         )
 
-        if data["files"]:
-            d.files = [
-                TGFSFileRef(message_id=file["messageId"], name=file["name"], location=d)
-                for file in data["files"]
-                if file["name"] and file["messageId"]
-            ]
+        d.files = [
+            TGFSFileRef(message_id=file["messageId"], name=file["name"], location=d)
+            for file in data.get("files") or []
+            if file.get("name") and file.get("messageId")
+        ]
 
-        d.children = [TGFSDirectory.from_dict(child, d) for child in data["children"]]
+        d.children = [
+            TGFSDirectory.from_dict(child, d) for child in data.get("children") or []
+        ]
         return d
 
     def create_dir(
@@ -74,15 +75,30 @@ class TGFSDirectory:
         if len(self.find_dirs([name])) > 0:
             raise FileOrDirectoryAlreadyExists(name)
 
-        child = TGFSDirectory(
-            name=name,
-            parent=self,
-            children=[] if not dir_to_copy else dir_to_copy.children,
-            files=[] if not dir_to_copy else dir_to_copy.files,
-        )
+        child = TGFSDirectory(name=name, parent=self)
+
+        if dir_to_copy:
+            # 深拷贝: 不能直接复用源目录的 children/files 列表,
+            # 否则后续对副本的增删会污染源目录, 且文件引用的 location
+            # 会错误地指向源目录。
+            child.files = [
+                TGFSFileRef(message_id=f.message_id, name=f.name, location=child)
+                for f in dir_to_copy.files
+            ]
+            child.children = [c._clone_under(child) for c in dir_to_copy.children]
 
         self.children.append(child)
         return child
+
+    def _clone_under(self, parent: "TGFSDirectory") -> "TGFSDirectory":
+        """Recursively clone this directory (and its contents) under `parent`."""
+        d = TGFSDirectory(name=self.name, parent=parent)
+        d.files = [
+            TGFSFileRef(message_id=f.message_id, name=f.name, location=d)
+            for f in self.files
+        ]
+        d.children = [c._clone_under(d) for c in self.children]
+        return d
 
     @classmethod
     def root_dir(cls) -> Self:

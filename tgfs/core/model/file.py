@@ -1,5 +1,6 @@
 import datetime
 import json
+import logging
 from dataclasses import dataclass, field
 from typing import Iterable, List
 from uuid import uuid4 as uuid
@@ -9,6 +10,8 @@ from tgfs.utils.time import FIRST_DAY_OF_EPOCH, ts
 
 from .common import validate_name
 from .serialized import TGFSFileDescSerialized, TGFSFileVersionSerialized
+
+logger = logging.getLogger(__name__)
 
 EMPTY_FILE_MESSAGE = -1
 INVALID_FILE_SIZE = -1
@@ -69,9 +72,13 @@ class TGFSFileVersion:
             updated_at = FIRST_DAY_OF_EPOCH
 
         if (message_ids := data.get("messageIds")) is None:
-            if (message_id := data["messageId"]) != EMPTY_FILE_MESSAGE:
-                message_ids = [message_id]
+            if (message_id := data.get("messageId")) is not None:
+                if message_id != EMPTY_FILE_MESSAGE:
+                    message_ids = [message_id]
+                else:
+                    message_ids = []
             else:
+                # 新版字段 messageIds 和旧版字段 messageId 均缺失
                 message_ids = []
         return TGFSFileVersion(
             id=data["id"],
@@ -116,7 +123,17 @@ class TGFSFileDesc:
 
     @staticmethod
     def from_dict(data: TGFSFileDescSerialized, name: str) -> "TGFSFileDesc":
-        versions = {v["id"]: TGFSFileVersion.from_dict(v) for v in data["versions"]}
+        versions: dict[str, TGFSFileVersion] = {}
+        for v in data.get("versions") or []:
+            try:
+                version = TGFSFileVersion.from_dict(v)
+            except (KeyError, TypeError, ValueError):
+                # 忽略无法解析的版本条目, 避免整份元数据解析失败
+                logger.warning(
+                    "Skipping invalid file version entry for %s: %s", name, v
+                )
+                continue
+            versions[version.id] = version
         if versions:
             latest_version_id = max(
                 versions, key=lambda k: versions[k].updated_at_timestamp

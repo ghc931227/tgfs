@@ -273,8 +273,39 @@ class TestTGFSDirectory:
 
         assert copy_dir.name == "copy"
         assert copy_dir.parent == parent
-        assert copy_dir.children == template.children
-        assert copy_dir.files == template.files
+        # 结构等价: 子目录/文件名一致
+        assert [c.name for c in copy_dir.children] == [
+            c.name for c in template.children
+        ]
+        assert [f.name for f in copy_dir.files] == [f.name for f in template.files]
+        # 深拷贝: 列表及元素不与源目录共享
+        assert copy_dir.children is not template.children
+        assert copy_dir.files is not template.files
+        assert copy_dir.files[0] is not template_file
+        assert copy_dir.files[0].location is copy_dir
+        assert copy_dir.children[0] is not template_child
+        assert copy_dir.children[0].parent is copy_dir
+
+    def test_create_dir_copy_isolation(self):
+        # Modifications to the copy must not affect the source directory
+        template = TGFSDirectory(name="template", parent=None)
+        template_file = TGFSFileRef(
+            message_id=123, name="template.txt", location=template
+        )
+        template.files.append(template_file)
+
+        parent = TGFSDirectory(name="parent", parent=None)
+        copy_dir = parent.create_dir("copy", template)
+
+        # 在副本中新建文件引用不会污染源目录
+        copy_dir.create_file_ref("new.txt", 456)
+        assert [f.name for f in template.files] == ["template.txt"]
+        assert [f.name for f in copy_dir.files] == ["template.txt", "new.txt"]
+
+        # 删除副本中的文件引用不会影响源目录
+        copy_dir.find_file("template.txt").delete()
+        assert [f.name for f in template.files] == ["template.txt"]
+        assert [f.name for f in copy_dir.files] == ["new.txt"]
 
     def test_create_dir_already_exists(self):
         # Test creating directory that already exists
@@ -487,7 +518,7 @@ class TestTGFSDirectory:
         root = TGFSDirectory.root_dir()
 
         # Empty names are not allowed, so this should raise an exception
-        with pytest.raises(IndexError):
+        with pytest.raises(InvalidName):
             TGFSDirectory(name="", parent=root)
 
     def test_absolute_path_complex_hierarchy(self):

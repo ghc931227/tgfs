@@ -40,12 +40,15 @@ class TestFileApi:
     def sample_file_desc(self, mocker) -> TGFSFileDesc:
         # Create a mock TGFSFileDesc with necessary attributes
         file_desc = mocker.Mock(spec=TGFSFileDesc)
-        file_desc.get_latest_version.return_value = TGFSFileVersion(
+        version = TGFSFileVersion(
             id="v1",
             updated_at=datetime.datetime.now(),
             message_ids=[123],
             part_sizes=[1024],
         )
+        file_desc.get_latest_version.return_value = version
+        # dataclass default_factory 字段不会出现在 Mock spec 中, 需显式提供
+        file_desc.versions = {"v1": version}
         return file_desc
 
     @pytest.fixture

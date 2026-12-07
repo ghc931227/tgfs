@@ -56,27 +56,44 @@ def unix_ms_to_http_date(t: int) -> str:
     return email.utils.formatdate(t / 1000, usegmt=True)
 
 
-def parse_range_header(range_header: str, content_length: int) -> tuple[int, int]:
+def parse_range_header(
+    range_header: str, content_length: int
+) -> Optional[tuple[int, int]]:
+    """Parse a Range header.
+
+    Returns:
+        (begin, end_exclusive) for a valid, satisfiable range.
+        None when the header is malformed or unsupported, in which case the
+        Range header should be ignored and the full content served (RFC 9110).
+    Raises:
+        ValueError when the range is syntactically valid but unsatisfiable,
+        which should be answered with 416.
+    """
     if not range_header.startswith("bytes="):
-        raise ValueError("Unsupported range unit")
+        return None
 
     range_value = range_header[len("bytes=") :].strip()
     if "," in range_value:
-        raise ValueError("Multiple ranges are not supported")
+        # multiple ranges are not supported -> ignore the header
+        return None
     if "-" not in range_value:
-        raise ValueError("Invalid range")
+        return None
 
     begin_str, end_str = range_value.split("-", 1)
 
-    if not begin_str:
-        suffix_length = int(end_str)
-        if suffix_length <= 0:
-            raise ValueError("Invalid suffix range")
-        begin = max(content_length - suffix_length, 0)
-        end_exclusive = content_length
-    else:
-        begin = int(begin_str)
-        end_exclusive = int(end_str) + 1 if end_str else content_length
+    try:
+        if not begin_str:
+            suffix_length = int(end_str)
+            if suffix_length <= 0:
+                return None
+            begin = max(content_length - suffix_length, 0)
+            end_exclusive = content_length
+        else:
+            begin = int(begin_str)
+            end_exclusive = int(end_str) + 1 if end_str else content_length
+    except ValueError:
+        # non-integer offsets -> malformed header, ignore it
+        return None
 
     if begin < 0 or begin >= content_length or end_exclusive <= begin:
         raise ValueError("Unsatisfiable range")
@@ -190,13 +207,19 @@ def create_app(
                     member.content_length(),
                 )
                 if "Range" in request.headers:
-                    is_range_request = True
+                    parsed_range = None
                     try:
-                        begin, end = parse_range_header(
+                        parsed_range = parse_range_header(
                             request.headers["Range"], content_length
                         )
                     except ValueError:
                         return RANGE_NOT_SATISFIABLE(content_length)
+                    if parsed_range is None:
+                        # malformed/unsupported Range header -> serve full content
+                        end = content_length
+                    else:
+                        is_range_request = True
+                        begin, end = parsed_range
                 else:
                     end = content_length
 
