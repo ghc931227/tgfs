@@ -144,6 +144,27 @@ class ByteCache:
             self._entries.move_to_end(key)
             self._save_index()
 
+    async def clear_message(self, chat: int, message_id: int) -> None:
+        """本地部署补丁: 某条消息的内容被就地替换后, 必须丢掉它的字节缓存。
+
+        置顶的 metadata.json 就是通过 edit_message_media 反复替换内容的,
+        消息 ID 不变但内容变了。字节缓存按 (chat, message_id, chunk_idx) 存,
+        没有版本号, 不清理就会把旧内容的前 2MB 和新内容的后半段拼在一起,
+        读出来是损坏的 JSON, 服务直接起不来。
+        """
+        async with self._lock:
+            await self._load_index()
+            prefix = (chat, message_id)
+            doomed = [k for k in self._entries if k[0] == chat and k[1] == message_id]
+            for k in doomed:
+                try:
+                    os.remove(self._path(*k))
+                except OSError:
+                    pass
+                self._entries.pop(k, None)
+            if doomed:
+                self._save_index()
+
     async def clear(self) -> None:
         async with self._lock:
             self._entries.clear()

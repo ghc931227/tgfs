@@ -209,6 +209,19 @@ class TelethonAPI(ITDLibClient):
         )
         return SendMessageResp(message_id=message.id)
 
+    async def _drop_byte_cache(self, chat: int, message_id: int) -> None:
+        """消息内容被就地替换后, 清掉它的磁盘字节缓存 (否则会读到新旧拼接的坏数据)。"""
+        try:
+            from tgfs.utils.byte_cache import get_byte_cache
+
+            cache = get_byte_cache()
+            if cache:
+                await cache.clear_message(chat, message_id)
+        except Exception:
+            logger.exception(
+                "Failed to clear byte cache for message %s", message_id
+            )
+
     async def _refresh_cache(self, chat: int, message_id: int) -> None:
         """本地部署补丁: 编辑消息后立刻回填缓存。
 
@@ -237,6 +250,7 @@ class TelethonAPI(ITDLibClient):
             message=req.message_id,
             text=req.message,
         )
+        await self._drop_byte_cache(req.chat, req.message_id)
         await self._refresh_cache(req.chat, req.message_id)
         return SendMessageResp(message_id=message.id)
 
@@ -252,6 +266,7 @@ class TelethonAPI(ITDLibClient):
                 md5_checksum="",
             ),
         )
+        await self._drop_byte_cache(req.chat, req.message_id)
         await self._refresh_cache(req.chat, req.message_id)
         return Message(message_id=message.id)
 
