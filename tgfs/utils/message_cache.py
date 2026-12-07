@@ -33,6 +33,14 @@ class MessageCache(Generic[K, V]):
     def __setitem__(self, key: K, value: V) -> None:
         self._lru[key] = value
 
+    def delete(self, key: K) -> None:
+        """本地部署补丁: 彻底移除缓存项 (回填失败时用, 避免残留的 None
+        让后续读取把消息误判成不存在)。"""
+        try:
+            del self._lru[key]
+        except KeyError:
+            pass
+
     def __getitem__(self, key: K) -> V:
         return self._lru[key]
 

@@ -209,13 +209,35 @@ class TelethonAPI(ITDLibClient):
         )
         return SendMessageResp(message_id=message.id)
 
+    async def _refresh_cache(self, chat: int, message_id: int) -> None:
+        """本地部署补丁: 编辑消息后立刻回填缓存。
+
+        上游在编辑前把缓存项置为 None, 编辑后却不回填, 于是紧接着的读取
+        (例如 WebDAV PUT 之后立刻 GET) 会命中这条 None, 把文件判成
+        "描述符不存在" -> 404 / size -1。
+        """
+        try:
+            fetched = await self.__get_messages(
+                entity=PeerChannel(channel_id=chat), ids=[message_id]
+            )
+            for m in self._transform_messages(fetched):
+                if m:
+                    channel_cache(chat).id[m.message_id] = m
+        except Exception:
+            logger.exception(
+                "Failed to refresh message cache after editing message %s", message_id
+            )
+            # 回填失败就把这条缓存项彻底删掉, 让下次读取重新走 API
+            channel_cache(chat).id.delete(message_id)
+
     async def edit_message_text(self, req: EditMessageTextReq) -> SendMessageResp:
         channel_cache(req.chat).id[req.message_id] = None
         message = await self._client.edit_message(
             entity=PeerChannel(channel_id=req.chat),
             message=req.message_id,
-            text=req.text,
+            text=req.message,
         )
+        await self._refresh_cache(req.chat, req.message_id)
         return SendMessageResp(message_id=message.id)
 
     async def edit_message_media(self, req: EditMessageMediaReq) -> Message:
@@ -230,6 +252,7 @@ class TelethonAPI(ITDLibClient):
                 md5_checksum="",
             ),
         )
+        await self._refresh_cache(req.chat, req.message_id)
         return Message(message_id=message.id)
 
     async def search_messages(self, req: SearchMessageReq) -> GetMessagesRespNoNone:
