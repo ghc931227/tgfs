@@ -78,10 +78,13 @@ async def run_server(app, host: str, port: int, name: str):
 async def warm_message_cache(clients: Clients, config: Config) -> None:
     """本地部署补丁: 启动后在后台把元数据树引用到的消息预热进内存缓存。
 
-    只预热树里真正用到的消息 (FR 指向的消息 + 经典 FD 里的内层文件消息),
-    走 get_messages -> 先读磁盘 message_cache, 命中就不请求 Telegram。
-    所以第二次以后的启动几乎不发 API 请求, 预热从几分钟降到几秒;
-    首次启动才需要按 90 条一批向 Telegram 拉取。
+    策略 (磁盘优先, 尽量不碰 Telegram):
+      1. 遍历元数据树收集所有 FR 指向的消息 ID, 先看磁盘 message_cache;
+         命中就直接进内存, 不发任何 API 请求。
+      2. 只有磁盘里缺的那部分, 才用 get_history 整段拉频道历史补齐
+         (按 ID 批量 get_messages 会被 GetMessagesRequest 限流到 ~28s/批,
+         2 万多条要跑几个小时; get_history 整段拉只要几分钟),
+         并且拉到的消息会落盘, 下次启动第 1 步就能全部命中。
     """
     import json
 
@@ -92,9 +95,19 @@ async def warm_message_cache(clients: Clients, config: Config) -> None:
         for child in node.children:
             collect_fr_ids(child, out)
 
-    async def fetch_chunks(client, ids: list) -> None:
-        for i in range(0, len(ids), 90):
-            await client.message_api.get_messages(ids[i : i + 90])
+    async def sweep_history(client) -> int:
+        min_id = 0
+        total = 0
+        while True:
+            msgs = await client.message_api.get_history(min_id, 200)
+            if not msgs:
+                break
+            total += len(msgs)
+            min_id = max(m.message_id for m in msgs)
+            if len(msgs) < 200:
+                break
+            await asyncio.sleep(0.2)
+        return total
 
     for channel_id in config.telegram.private_file_channel:
         metadata_cfg = config.tgfs.metadata[channel_id]
@@ -103,13 +116,41 @@ async def warm_message_cache(clients: Clients, config: Config) -> None:
             fr_ids: list = []
             collect_fr_ids(client.dir_api.root, fr_ids)
             fr_ids = list(dict.fromkeys(fr_ids))
-            await fetch_chunks(client, fr_ids)
 
-            # 经典模式: FD 描述消息是 JSON 文本, 解析出内层真实文件消息再预热一轮
+            meta_store = None
+            try:
+                from tgfs.utils.message_meta_store import get_message_meta_store
+
+                meta_store = get_message_meta_store()
+            except Exception:
+                pass
+
+            chat_id = client.message_api.private_file_channel
+            if meta_store is not None:
+                need_api = [
+                    mid
+                    for mid in fr_ids
+                    if not meta_store.is_missing(chat_id, mid)
+                    and meta_store.get(chat_id, mid) is None
+                ]
+            else:
+                need_api = list(fr_ids)
+
+            logger.info(
+                "Warm-up %s: %s refs, %s need Telegram",
+                metadata_cfg.name,
+                len(fr_ids),
+                len(need_api),
+            )
+
+            if need_api:
+                swept = await sweep_history(client)
+                logger.info("History sweep for %s: %s messages", metadata_cfg.name, swept)
+
+            # 经典模式: FD 描述消息是 JSON 文本, 解析出内层真实文件消息再补一轮
             inner: list = []
             for i in range(0, len(fr_ids), 90):
-                batch = fr_ids[i : i + 90]
-                msgs = await client.message_api.get_messages(batch)
+                msgs = await client.message_api.get_messages(fr_ids[i : i + 90])
                 for msg in msgs:
                     if not msg:
                         continue
@@ -122,8 +163,8 @@ async def warm_message_cache(clients: Clients, config: Config) -> None:
                     except Exception:
                         pass
             inner = list(dict.fromkeys(inner))
-            if inner:
-                await fetch_chunks(client, inner)
+            for i in range(0, len(inner), 90):
+                await client.message_api.get_messages(inner[i : i + 90])
 
             logger.info(
                 "Message cache warm-up done for %s: %s refs + %s inner messages",
