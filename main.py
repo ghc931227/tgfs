@@ -76,32 +76,60 @@ async def run_server(app, host: str, port: int, name: str):
 
 
 async def warm_message_cache(clients: Clients, config: Config) -> None:
-    """本地部署补丁: 启动后在后台把频道消息历史预热进消息缓存。
+    """本地部署补丁: 启动后在后台把元数据树引用到的消息预热进内存缓存。
 
-    消息缓存 (TGFS_MESSAGE_CACHE_SIZE) 足够大时, 重启后所有目录列表的
-    desc/mime 查询全部命中缓存, 首次列表也能秒开, 不用等逐目录冷预取。
-    分块拉取(200/批) + 小间隔, 避免触发 Telegram 限流。
+    只预热树里真正用到的消息 (FR 指向的消息 + 经典 FD 里的内层文件消息),
+    走 get_messages -> 先读磁盘 message_cache, 命中就不请求 Telegram。
+    所以第二次以后的启动几乎不发 API 请求, 预热从几分钟降到几秒;
+    首次启动才需要按 90 条一批向 Telegram 拉取。
     """
+    import json
+
     logger = logging.getLogger(__name__)
+
+    def collect_fr_ids(node, out: list) -> None:
+        out.extend(f.message_id for f in node.find_files())
+        for child in node.children:
+            collect_fr_ids(child, out)
+
+    async def fetch_chunks(client, ids: list) -> None:
+        for i in range(0, len(ids), 90):
+            await client.message_api.get_messages(ids[i : i + 90])
+
     for channel_id in config.telegram.private_file_channel:
         metadata_cfg = config.tgfs.metadata[channel_id]
         client = clients[metadata_cfg.name]
         try:
-            min_id = 0
-            total = 0
-            while True:
-                msgs = await client.message_api.get_history(min_id, 200)
-                if not msgs:
-                    break
-                total += len(msgs)
-                min_id = max(m.message_id for m in msgs)
-                if len(msgs) < 200:
-                    break
-                await asyncio.sleep(0.2)
+            fr_ids: list = []
+            collect_fr_ids(client.dir_api.root, fr_ids)
+            fr_ids = list(dict.fromkeys(fr_ids))
+            await fetch_chunks(client, fr_ids)
+
+            # 经典模式: FD 描述消息是 JSON 文本, 解析出内层真实文件消息再预热一轮
+            inner: list = []
+            for i in range(0, len(fr_ids), 90):
+                batch = fr_ids[i : i + 90]
+                msgs = await client.message_api.get_messages(batch)
+                for msg in msgs:
+                    if not msg:
+                        continue
+                    text = (getattr(msg, "text", "") or "").lstrip()
+                    if not text.startswith("{"):
+                        continue
+                    try:
+                        for v in json.loads(text).get("versions") or []:
+                            inner.extend((v.get("message_ids") or [])[:1])
+                    except Exception:
+                        pass
+            inner = list(dict.fromkeys(inner))
+            if inner:
+                await fetch_chunks(client, inner)
+
             logger.info(
-                "Message cache warm-up done for %s: %s messages",
+                "Message cache warm-up done for %s: %s refs + %s inner messages",
                 metadata_cfg.name,
-                total,
+                len(fr_ids),
+                len(inner),
             )
         except Exception:
             logger.exception("Message cache warm-up failed for %s", metadata_cfg.name)
@@ -117,17 +145,19 @@ async def warm_message_cache(clients: Clients, config: Config) -> None:
         base_path = "/webdav"
 
         async def prerender(client, dir_node, rel: str) -> None:
-            member = Folder(rel or "/", client)
+            # 注意: Folder 的路径必须以 "/" 结尾, 否则子目录拼接会丢分隔符
+            # (曾导致 "/2026" + "10" -> "/202610" 的预渲染失败)
+            member = Folder(rel, client)
             await prime_propfind_cache(member, 1, default_props, base_path)
             for child in dir_node.children:
-                await prerender(client, child, f"{rel.rstrip('/')}/{child.name}")
+                await prerender(client, child, f"{rel.rstrip('/')}/{child.name}/")
 
         for channel_id in config.telegram.private_file_channel:
             metadata_cfg = config.tgfs.metadata[channel_id]
             client = clients[metadata_cfg.name]
             root_node = client.dir_api.root
             # client 的树根即 WebDAV 的 /<metadata_name>/, 子目录相对它展开
-            await prerender(client, root_node, "")
+            await prerender(client, root_node, "/")
             logger.info("Propfind cache prerender done for %s", metadata_cfg.name)
     except Exception:
         logger.exception("Propfind cache prerender failed")

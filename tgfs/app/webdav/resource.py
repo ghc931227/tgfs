@@ -12,7 +12,12 @@ from tgfs.reqres import FileContent
 
 
 class Resource(_Resource):
-    def __init__(self, path: str, client: Client):
+    def __init__(
+        self,
+        path: str,
+        client: Client,
+        file_ref: Optional[TGFSFileRef] = None,
+    ):
         super().__init__(f"/{client.name}{path}")
 
         self.__relative_path = path
@@ -20,7 +25,15 @@ class Resource(_Resource):
         self.__fs_cache = gfc[client.name]
         self.__ops = Ops(client)
 
-        if not (fr := self.__ops.stat_file(path)):
+        # 本地部署补丁: 列目录时 Folder 已经持有 TGFSFileRef, 直接传进来,
+        # 省掉 stat_file() 里对整个目录的线性扫描。
+        # 原来每个文件都要 O(n) 扫一遍所在目录, n 个文件就是 O(n^2):
+        # 上万文件的月份目录一次 PROPFIND 要一两分钟。传入 ref 后为 O(1)。
+        if file_ref is not None:
+            fr: Optional[TGFSFileRef] = file_ref
+        else:
+            fr = self.__ops.stat_file(path)
+        if not fr:
             raise TechnicalError(f"Resource {path} does not exist")
 
         self.__fr: TGFSFileRef = fr
@@ -30,7 +43,8 @@ class Resource(_Resource):
     async def __fd(self) -> TGFSFileDesc:
         async with self.__lock:
             if self.__fd_value is None:
-                self.__fd_value = await self.__ops.desc(self.__relative_path)
+                # 直接用已解析的 ref 取描述符, 不再按路径重新查一遍目录
+                self.__fd_value = await self.__client.file_api.desc(self.__fr)
         return self.__fd_value
 
     async def creation_date(self) -> int:
@@ -57,8 +71,9 @@ class Resource(_Resource):
         return self.__fr.name
 
     async def get_content(self, begin: int = 0, end: int = -1) -> FileContent:
-        return await self.__ops.download(
-            self.__relative_path,
+        # 直接用已解析的 ref, 避免 download() 再按路径扫一遍目录
+        return await self.__client.file_api.retrieve(
+            self.__fr,
             begin,
             end,
             os.path.basename(self.__relative_path),

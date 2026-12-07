@@ -26,6 +26,13 @@ class Folder(_Folder):
         self.__folder = client.dir_api.root if path == "/" else self.__ops.cd(path)
         self.__sub_folders = frozenset([d.name for d in self.__folder.find_dirs()])
         self.__sub_files = frozenset([f.name for f in self.__folder.find_files()])
+        # 本地部署补丁: 名字 -> TGFSFileRef 的映射, 只建一次。
+        # member() 直接把 ref 交给 Resource, 避免每个文件都 stat_file() 扫一遍目录
+        # (上万个文件的目录里那是 O(n^2), 一次列表要一两分钟)。
+        # 同名时保留第一个, 与 find_file() 的语义一致。
+        self.__file_refs: dict[str, object] = {}
+        for f in self.__folder.find_files():
+            self.__file_refs.setdefault(f.name, f)
 
     @property
     def fs_cache(self) -> FSCache:
@@ -86,7 +93,11 @@ class Folder(_Folder):
             return self
 
         if path_parts[0] in self.__sub_files:
-            return Resource(self._sub_path(path_parts[0]), self.__client)
+            return Resource(
+                self._sub_path(path_parts[0]),
+                self.__client,
+                file_ref=self.__file_refs.get(path_parts[0]),
+            )
 
         if path_parts[0] in self.__sub_folders:
             if len(path_parts) > 1:

@@ -148,14 +148,18 @@ class TelethonAPI(ITDLibClient):
                 pass
 
             still_missing: List[int] = []
-            if meta_store:
-                for mid in message_id_to_fetch:
-                    if cached := meta_store.get(req.chat, mid):
-                        cache[mid] = cached
-                    else:
-                        still_missing.append(mid)
-            else:
-                still_missing = list(message_id_to_fetch)
+            for mid in message_id_to_fetch:
+                if meta_store is None:
+                    still_missing.append(mid)
+                    continue
+                if cached := meta_store.get(req.chat, mid):
+                    cache[mid] = cached
+                elif meta_store.is_missing(req.chat, mid):
+                    # 本地部署补丁: 磁盘上已记录该消息不存在, 直接缓存 None,
+                    # 重启后不再为它重复请求 Telegram。
+                    cache[mid] = None
+                else:
+                    still_missing.append(mid)
 
             if still_missing:
                 fetched_messages = await self.__get_messages(
@@ -175,6 +179,8 @@ class TelethonAPI(ITDLibClient):
                 for mid in still_missing:
                     if mid not in fetched_ids:
                         cache[mid] = None
+                        if meta_store:
+                            meta_store.put_missing(req.chat, mid)
 
         return GetMessagesResp(cache.gets(req.message_ids))
 
@@ -187,8 +193,20 @@ class TelethonAPI(ITDLibClient):
         )
         transformed = list(exclude_none(self._transform_messages(messages)))
         cache = channel_cache(req.chat).id
+        # 本地部署补丁: 历史消息同样落盘到 message_cache。
+        # 否则重启后要重新拉一遍整个频道历史(几万条, 受限流要好几分钟),
+        # 期间所有目录列表都是冷的。
+        meta_store = None
+        try:
+            from tgfs.utils.message_meta_store import get_message_meta_store
+
+            meta_store = get_message_meta_store()
+        except Exception:
+            pass
         for message in transformed:
             cache[message.message_id] = message
+            if meta_store:
+                meta_store.put(req.chat, message)
         return GetMessagesRespNoNone(transformed)
 
     async def send_text(self, req: SendTextReq) -> SendMessageResp:

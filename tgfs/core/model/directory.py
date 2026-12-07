@@ -107,7 +107,9 @@ class TGFSDirectory:
     def find_dirs(self, names: Iterable[str] = tuple()) -> List["TGFSDirectory"]:
         if not names:
             return self.children
-        return [child for child in self.children if child.name in frozenset(names)]
+        # 本地部署补丁: 名字集合只建一次, 不要在推导式里对每个子目录重建 frozenset
+        wanted = frozenset(names)
+        return [child for child in self.children if child.name in wanted]
 
     def find_dir(self, name: str) -> "TGFSDirectory":
         dirs = self.find_dirs([name])
@@ -118,7 +120,8 @@ class TGFSDirectory:
     def find_files(self, names: Iterable[str] = tuple()) -> List[TGFSFileRef]:
         if not names:
             return self.files
-        return [file for file in self.files if file.name in frozenset(names)]
+        wanted = frozenset(names)
+        return [file for file in self.files if file.name in wanted]
 
     def find_file(self, name: str) -> TGFSFileRef:
         files = self.find_files([name])

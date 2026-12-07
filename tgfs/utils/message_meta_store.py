@@ -26,6 +26,9 @@ class MessageMetaStore:
     def _path(self, chat: int, message_id: int) -> str:
         return os.path.join(self._dir, str(chat), f"{message_id}.json")
 
+    def _missing_path(self, chat: int, message_id: int) -> str:
+        return os.path.join(self._dir, str(chat), f"{message_id}.missing")
+
     @staticmethod
     def _serialize(message: MessageResp) -> dict:
         return {
@@ -92,6 +95,29 @@ class MessageMetaStore:
     def invalidate(self, chat: int, message_id: int) -> None:
         try:
             os.remove(self._path(chat, message_id))
+        except OSError:
+            pass
+        self.clear_missing(chat, message_id)
+
+    # ---- 本地部署补丁: 「消息已不存在」的持久化标记 ----
+    # 频道里被删掉的消息, Telegram 永远返回空。原先只在内存里缓存 None,
+    # 一重启就全部失效, 大目录里只要有几个这种文件, 每次列表都要为它们
+    # 重新发 API 请求并触发限流。落盘成 .missing 标记后重启也不再重试。
+    def is_missing(self, chat: int, message_id: int) -> bool:
+        return os.path.exists(self._missing_path(chat, message_id))
+
+    def put_missing(self, chat: int, message_id: int) -> None:
+        path = self._missing_path(chat, message_id)
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write("1")
+        except OSError:
+            pass
+
+    def clear_missing(self, chat: int, message_id: int) -> None:
+        try:
+            os.remove(self._missing_path(chat, message_id))
         except OSError:
             pass
 
