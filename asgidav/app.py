@@ -39,6 +39,22 @@ def _propfind_related(entry_path: str, reset_path: str) -> bool:
     )
 
 
+async def prime_propfind_cache(member: Member, depth: int, props, base_path: str) -> None:
+    """本地部署补丁: 预渲染某目录的 PROPFIND 响应并存入缓存。
+
+    启动预热阶段调用, 让重启后用户第一次列表也能秒开。
+    member.path 即请求路径 (含客户端名前缀), 与 handle_propfind 的键一致。
+    """
+    key_path = "/" + member.path.strip("/") if member.path.strip("/") else "/"
+    key = f"{key_path}|{depth}|{sorted(str(p) for p in (props or []))}"
+    if key in _propfind_cache:
+        return
+    try:
+        _propfind_cache[key] = await propfind((member,), depth, props, base_path)
+    except Exception:
+        logger.exception("prime_propfind_cache failed for %s", member.path)
+
+
 def invalidate_propfind_cache(path: str = "") -> None:
     """目录内容变更时失效相关缓存。path 为相对路径 (不含客户端名前缀),
     采用后缀匹配以命中各客户端前缀下的同路径条目; path 为根时全部清空。"""
@@ -190,7 +206,8 @@ def create_app(
         r = await PropfindRequest.from_request(request)
         cache_key = None
         if propfind_cacheable is not None and propfind_cacheable(path):
-            cache_key = f"{path}|{r.depth}|{sorted(str(p) for p in (r.props or []))}"
+            key_path = "/" + path.strip("/") if path.strip("/") else "/"
+            cache_key = f"{key_path}|{r.depth}|{sorted(str(p) for p in (r.props or []))}"
             if (cached := _propfind_cache.get(cache_key)) is not None:
                 return Response(
                     cached,

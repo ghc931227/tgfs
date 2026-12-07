@@ -106,6 +106,32 @@ async def warm_message_cache(clients: Clients, config: Config) -> None:
         except Exception:
             logger.exception("Message cache warm-up failed for %s", metadata_cfg.name)
 
+    # 预渲染各目录的 PROPFIND 响应缓存, 重启后首次列表也秒开。
+    # 放在消息预热之后, 渲染全程命中消息缓存, 不再产生 API 请求。
+    try:
+        from asgidav.app import prime_propfind_cache
+        from asgidav.reqres import PropfindRequest
+        from tgfs.app.webdav.folder import Folder
+
+        default_props = PropfindRequest.props
+        base_path = "/webdav"
+
+        async def prerender(client, dir_node, rel: str) -> None:
+            member = Folder(rel or "/", client)
+            await prime_propfind_cache(member, 1, default_props, base_path)
+            for child in dir_node.children:
+                await prerender(client, child, f"{rel.rstrip('/')}/{child.name}")
+
+        for channel_id in config.telegram.private_file_channel:
+            metadata_cfg = config.tgfs.metadata[channel_id]
+            client = clients[metadata_cfg.name]
+            root_node = client.dir_api.root
+            # client 的树根即 WebDAV 的 /<metadata_name>/, 子目录相对它展开
+            await prerender(client, root_node, "")
+            logger.info("Propfind cache prerender done for %s", metadata_cfg.name)
+    except Exception:
+        logger.exception("Propfind cache prerender failed")
+
 
 async def main():
     config = get_config()
