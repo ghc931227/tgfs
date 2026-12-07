@@ -126,13 +126,24 @@ async def warm_message_cache(clients: Clients, config: Config) -> None:
                 pass
 
             chat_id = client.message_api.private_file_channel
+            need_api: list = []
             if meta_store is not None:
-                need_api = [
-                    mid
-                    for mid in fr_ids
-                    if not meta_store.is_missing(chat_id, mid)
-                    and meta_store.get(chat_id, mid) is None
-                ]
+                # 直接把磁盘上的消息元数据灌进内存缓存, 不经过 message broker
+                # (broker 每批要 sleep 0.5s 合并请求, 2 万多条要多花两分钟)。
+                from tgfs.utils.message_cache import channel_cache
+
+                id_cache = channel_cache(chat_id).id
+                for mid in fr_ids:
+                    if id_cache.has(mid):
+                        continue
+                    if meta_store.is_missing(chat_id, mid):
+                        id_cache[mid] = None
+                        continue
+                    stored = meta_store.get(chat_id, mid)
+                    if stored is not None:
+                        id_cache[mid] = stored
+                    else:
+                        need_api.append(mid)
             else:
                 need_api = list(fr_ids)
 
